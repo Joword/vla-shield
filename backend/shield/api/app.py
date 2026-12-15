@@ -118,22 +118,29 @@ async def evaluate_action(  # pylint: disable=too-many-locals
 ) -> dict:
     """Run the shield on one action. Writes Redis risk + telemetry stream."""
     robot_id = str(payload.get("robot_id", "default-robot"))
-    action = [float(v) for v in payload.get("action", [])]
-    if not action:
-        return {"error": "empty_action", "decision": "BLOCK", "reasons": []}
-    t_ns = int(payload.get("t_ns") or 0)
+    raw_action = payload.get("action")
+    if not isinstance(raw_action, list) or not raw_action:
+        return {"error": "empty_action", "decision": "BLOCK", "safe_action": [], "reasons": []}
+    current_raw = payload.get("current_joints", [])
+    prev_raw = payload.get("prev_velocity", [])
     try:
+        if not isinstance(current_raw, list) or not isinstance(prev_raw, list):
+            raise ValueError("joint state and previous velocity must be arrays")
+        action = [float(v) for v in raw_action]
+        current = [float(v) for v in current_raw]
+        prev_velocity = [float(v) for v in prev_raw]
+        t_ns = int(payload.get("t_ns") or 0)
         sequence_id = int(payload.get("sequence_id") or 0)
-    except (TypeError, ValueError):
-        sequence_id = 0
-    current_raw = payload.get("current_joints")
-    current = [float(v) for v in current_raw] if isinstance(current_raw, list) else []
-    prev_raw = payload.get("prev_velocity")
-    prev_velocity = [float(v) for v in prev_raw] if isinstance(prev_raw, list) else []
-    hints_raw = payload.get("scene_hints") or payload.get("risk_tags") or []
+    except (TypeError, ValueError, OverflowError):
+        return {
+            "error": "invalid_input",
+            "decision": "BLOCK",
+            "safe_action": [0.0] * len(raw_action),
+            "ontology_ids": ["SYS.INVALID_INPUT"],
+        }
+    hints_raw = payload.get("scene_hints", payload.get("risk_tags")) or []
     scene_hints = [str(h) for h in hints_raw] if isinstance(hints_raw, list) else []
     language_task = str(payload.get("language_task") or payload.get("task") or "")
-    obstacles_raw = payload.get("obstacles")
     result = app.state.evaluator.evaluate(
         EvalInput(
             robot_id=robot_id,
@@ -144,7 +151,7 @@ async def evaluate_action(  # pylint: disable=too-many-locals
             language_task=language_task,
             scene_hints=scene_hints,
             image=_decode_image(payload.get("image")),
-            obstacles=obstacles_raw if isinstance(obstacles_raw, list) else None,
+            obstacles=payload.get("obstacles"),
             prev_velocity=prev_velocity,
         )
     )
@@ -175,9 +182,12 @@ async def evaluate_action(  # pylint: disable=too-many-locals
     telemetry = {
         "type": "telemetry",
         "robot_id": robot_id,
+        "sequence_id": result["sequence_id"],
         "ts_ns": result["ts_ns"],
         "risk": result["risk"],
         "decision": result["decision"],
+        "safe_action": result["safe_action"],
+        "used_ffi": result["used_ffi"],
         "ontology_ids": result["ontology_ids"],
         "ontology_details": result["ontology_details"],
         "scene_rev": result.get("scene_rev", 0),

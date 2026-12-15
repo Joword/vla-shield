@@ -10,6 +10,7 @@ const STAGES: { key: keyof LatencyBreakdown; label: string; color: string }[] = 
   { key: "tf2_ms",      label: "tf2",       color: "#fb923c" },
   { key: "arbiter_ms",  label: "Arbiter",   color: "#f87171" },
   { key: "shadow_ms",   label: "Shadow",    color: "#a78bfa" },
+  { key: "vfv_ms",      label: "VFV",       color: "#e879f9" },
 ];
 
 const BUDGET_MS = 5.0; // hot-path budget; sparkline dashed line uses this too

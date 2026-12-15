@@ -33,13 +33,24 @@ pub fn confirm_aabb_hit(a: &Aabb, b: &Aabb, deflate: f64) -> bool {
 
 /// Non-adjacent link vs link, uninflated boxes.
 pub fn self_collision_pairs(boxes: &[(String, Aabb)]) -> Vec<CollisionPair> {
+    self_collision_pairs_at_depths(boxes, None)
+}
+
+pub(crate) fn self_collision_pairs_at_depths(
+    boxes: &[(String, Aabb)],
+    depths: Option<&[usize]>,
+) -> Vec<CollisionPair> {
     let n = boxes.len();
+    let depths = depths.filter(|d| d.len() == n);
     let mut pairs = Vec::new();
     if n < SELF_SKIP_ADJACENT + 2 {
         return pairs;
     }
     for i in 0..n {
         for j in (i + 1 + SELF_SKIP_ADJACENT)..n {
+            if depths.is_some_and(|d| d[j] - d[i] <= SELF_SKIP_ADJACENT) {
+                continue;
+            }
             if confirm_aabb_hit(&boxes[i].1, &boxes[j].1, SELF_DEFLATE) {
                 let lc = boxes[i].1.center();
                 let oc = boxes[j].1.center();
@@ -82,6 +93,9 @@ mod tests {
         assert_eq!(pairs.len(), 1);
         assert_eq!(pairs[0].link, "l0");
         assert_eq!(pairs[0].obstacle, "l3");
+        // Only an explicitly co-located proxy frame changes adjacency.
+        assert!(self_collision_pairs_at_depths(&boxes, Some(&[0, 1, 1, 2])).is_empty());
+        assert_eq!(self_collision_pairs_at_depths(&boxes, Some(&[0, 1, 2, 3])).len(), 1);
     }
 
     #[test]

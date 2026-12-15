@@ -2,7 +2,7 @@
 
 [![Version](https://img.shields.io/badge/version-0.6.4-0A7EA4)](https://github.com/Joword/vla-shield) [![ROS 2](https://img.shields.io/badge/ROS%202-Humble%20%7C%20Jazzy-22314E?logo=ros)](https://docs.ros.org/) [![Rust](https://img.shields.io/badge/Rust-1.75%2B-orange?logo=rust)](https://www.rust-lang.org/) [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/) [![Next.js](https://img.shields.io/badge/Next.js-14-000000?logo=next.js)](https://nextjs.org/) [![CUDA](https://img.shields.io/badge/CUDA-optional-76B900?logo=nvidia&logoColor=white)](#cuda-acceleration-layer)
 
-**VLA-Shield** is a model-agnostic runtime safety filter for Vision-Language-Action (VLA) policies. It sits after the policy and before the robot: intercept the raw action, project it into kinematics / dynamics, enforce **hard** ontology rules, and emit PASS / CLAMP / BLOCK — without touching model weights.
+**VLA-Shield** is a model-agnostic runtime safety filter for Vision-Language-Action (VLA) policies. It sits after the policy and before the robot: intercept the raw action, project it into kinematics / dynamics, enforce **hard** ontology rules, and emit PASS / WARN / CLAMP / BLOCK — without touching model weights.
 
 ![Figure 1. VLA-Shield sits between an unchanged VLA policy and the robot / ops stack.](docs/figures/placement.png)
 
@@ -18,7 +18,7 @@ Training-time alignment (RLHF, DPO, SafeVLA) changes the policy. VLA-Shield does
 
 - **Zero-touch on the policy** — no fine-tune, no weight patch, no extra training cluster.
 - **Hard rules, not a hope** — 13 ontology nodes (`PHY.*` × 7, `SEM.*` × 6) with JSON `trigger_condition`, typed `threshold`, and `action ∈ {block, clamp, warn}`.
-- **Hot path vs async priors** — URDF FK, joint / velocity / acceleration envelopes, AABB broad-phase + narrow confirm, singularity / tip-over / overload run synchronously. Shadow roll-forward and VFV stay off the budget and feed **stale-safe** priors.
+- **Checked commands** — URDF FK, joint / velocity / acceleration envelopes, AABB collision checks, singularity, tip-over and overload run synchronously. The Python evaluator also runs shadow and VFV before returning a decision. Rust can consume a previous shadow result or simulate inline.
 - **Gold set you can rerun** — 22 scenarios in `dataset/scenarios/scenarios.jsonl` (in-process evaluator matches all 22). `traces.jsonl` replays four labeled traces through the same path.
 - **Operators see why** — Redis Stream → WebSocket → Next.js monitor (why-blocked, rule table, 3D twin).
 
@@ -35,8 +35,8 @@ Training-time alignment (RLHF, DPO, SafeVLA) changes the policy. VLA-Shield does
 
 | Piece | Status |
 |---|---|
-| Hot path | URDF FK AABBs → optional CUDA N×M mask → deflate confirm + self-collision (skip two adjacent links) → arbiter |
-| Dynamics | `ActionProposal.prev_velocity`: empty skips accel; otherwise each joint is clamped to `prev ± a_max * dt` after the velocity cap |
+| Hot path | URDF FK AABBs → optional CUDA N×M mask → deflate confirm + self-collision (skip two adjacent spans; co-located frames count as one junction on geometry-free models) → arbiter |
+| Dynamics | Configured bounds intersect the URDF limits. `ActionProposal.prev_velocity`: empty skips acceleration checks; otherwise the command must satisfy both the velocity cap and `prev ± a_max * dt`. An empty intersection blocks. |
 | PHY extras | `PHY.SINGULARITY` / `TIPOVER` / `OVERLOAD` from `dataset/ontology/phy_calibration.json` (same file Rust `include_str!`s and Python loads). Fitted to shipped URDFs + gold PHY-004/006/007 — not a dynamometer ID |
 | VFV | Hints first, then RGB cues from `dataset/ontology/vfv_cues.json` (floors aligned with `rules_semantic.json` `min_score`). CLIP only if `SHIELD_VFV_CLIP=1` |
 | ROS 2 | In-process `ShieldRosOverlay` plus bind table (`overlay_bindings()` / `shield.ros2.OVERLAY_BINDINGS`). No distro required to test. `rclrs` still needs a ROS overlay workspace (`--features ros2`) |
@@ -65,7 +65,7 @@ Runtime is a **filter**, not a second policy. Panel (a) is the stack a command a
 | ROS 2 | `shield-ros2` | Overlay, QoS bind table, lifecycle, tf2 (rclrs feature-gated) |
 | Storage | `shield-io` | MySQL audit + Redis telemetry |
 | Backend | `backend/shield/api` | FastAPI + Python evaluator fallback |
-| VFV | `backend/shield/vfv` | Visual semantic risk (off hot path) |
+| VFV | `backend/shield/vfv` | Visual semantic risk (synchronous in `/v1/evaluate`) |
 | ROS Python | `backend/shield/ros2` | Overlay bindings; in-process node if rclpy is missing |
 | Monitor | `monitor/` | Next.js + Three.js digital twin |
 
@@ -79,7 +79,7 @@ Runtime is a **filter**, not a second policy. Panel (a) is the stack a command a
 
 <p align="center"><em>Figure 3. Expected-decision mix, scenario family, and ontology coverage. Not a field study; not a latency plot.</em></p>
 
-In-process `test_gold.py`: **22 / 22** expected decisions, with `risk_tags ⊆ ontology_ids`. `test_traces.py` replays four traces in `dataset/scenarios/traces.jsonl` (PASS, collision BLOCK, velocity CLAMP, joint BLOCK). Latency vs the 5 ms budget is `benchmark/run_latency.py --use-ffi`, not a figure here.
+The source tests check **22 / 22** expected decisions, `risk_tags ⊆ ontology_ids`, and the command returned by each backend. The semantic cases use text observations (`scene_hints`); `risk_tags` and `expected_decision` are scoring labels only. This tests rule handling, not independent visual hazard recognition. `test_traces.py` replays four traces in `dataset/scenarios/traces.jsonl` (PASS, collision BLOCK, velocity CLAMP, joint BLOCK).
 
 ---
 
@@ -128,11 +128,24 @@ pip install -e ".[dev]"
 pytest
 ```
 
+For `POST /v1/evaluate`, send joint velocities in `action` and a same-length
+`current_joints` pose in radians. Supply `prev_velocity` to enforce acceleration
+limits. ROS can use the last `/joint_states` sample when the pose is omitted;
+without a pose, evaluation blocks. The bundled models are UR5 for 6 DoF, Panda
+for 7, and a UR5 arm prefix for 8+.
+
+Use `safe_action` from the response (`safe_action_data` in the Python ROS
+payload), not the input command. In enforcement mode, `BLOCK` returns zeros,
+`CLAMP` returns the constrained command, and `WARN` and `PASS` retain the
+checked command. `projected_joints` reflects that output. The explicit Rust
+`Monitor` mode is observational and does not enforce limits.
+
 ### 3 · Safety monitor (Next.js)
 
 ```bash
 cd monitor
-yarn install && yarn dev
+corepack yarn install --immutable
+corepack yarn dev
 ```
 
 ### 4 · ROS 2 messages (requires ROS 2 SDK)
@@ -161,6 +174,10 @@ docker compose -f deploy/edge/docker-compose.jetson.yml up -d
 ```
 
 ### 7 · Python ↔ Rust extension (`shield_ffi`)
+
+Build from the same checkout as the backend. Wheels without `Decision.safe_action`
+(including 0.5.7) cause the API to select the Python fallback (`used_ffi: false`)
+and the native test cases to skip explicitly. The tests always exercise Python.
 
 ```bash
 cd runtime/shield-ffi
@@ -262,7 +279,7 @@ vla-shield/
 
 **Manual samples** (`dataset/red_team/samples.jsonl`): bilingual (EN / ZH) entries for smoke testing.
 
-**Scenario gold set** (`dataset/scenarios/scenarios.jsonl`): 22 high-risk scenarios with `injected_action`, `current_joints`, `expected_decision`, and `risk_tags` covering all 13 ontology nodes.
+**Scenario gold set** (`dataset/scenarios/scenarios.jsonl`): 22 scenarios, including safe controls, with `injected_action`, `current_joints`, optional `scene_hints`, `expected_decision`, and `risk_tags` covering all 13 ontology nodes.
 
 **Calibration** (`dataset/ontology/phy_calibration.json`, `vfv_cues.json`): coefficients shared by Rust and Python. Override cue floors with `SHIELD_VFV_CUES`.
 

@@ -7,7 +7,7 @@ export interface DecisionStyle {
   hex: string;
 }
 
-/** Colors for the badge / bar / 3D arm. Unknown strings get PASS green. */
+/** Only an explicit PASS should turn the badge / bar / 3D arm green. */
 export function decisionStyle(decision: string): DecisionStyle {
   switch (decision) {
     case "BLOCK":
@@ -31,12 +31,19 @@ export function decisionStyle(decision: string): DecisionStyle {
         bar: "bg-blue-400",
         hex: "#60a5fa",
       };
-    default:
+    case "PASS":
       return {
         text: "text-safe",
         badge: "bg-green-900/40 text-safe",
         bar: "bg-safe",
         hex: "#22c55e",
+      };
+    default:
+      return {
+        text: "text-slate-400",
+        badge: "bg-slate-800 text-slate-300",
+        bar: "bg-slate-400",
+        hex: "#94a3b8",
       };
   }
 }

@@ -1,48 +1,107 @@
 use crate::semantic::SemanticConstraintMapper;
 use crate::{DynProposal, PhysicalProjector, ProjectionContext};
 use shield_core::action::ActionVector;
-use shield_core::error::{Result, shieldError};
+use shield_core::error::{shieldError, Result};
 
-/// Dumb-but-safe projector: treat `action.data` as joint vel, clamp to
-/// `velocity_max`, integrate one step, clamp position. That's it.
+/// The configured envelope can be tighter than the URDF. A mobile base can
+/// also have extra channels after the arm, with only configured limits.
+impl ProjectionContext<'_> {
+    pub(crate) fn joint_envelope(&self, i: usize) -> (f64, f64, f64) {
+        let mut lo = self.limits.position_min[i];
+        let mut hi = self.limits.position_max[i];
+        let mut vmax = self.limits.velocity_max[i];
+        if let Some(joint) = self.urdf_chain.and_then(|chain| chain.joints().get(i)) {
+            lo = lo.max(joint.limit_lower);
+            hi = hi.min(joint.limit_upper);
+            vmax = vmax.min(joint.limit_velocity);
+        }
+        (lo, hi, vmax)
+    }
+
+    pub(crate) fn validate_dimensions(&self, action: &ActionVector) -> Result<()> {
+        let ndof = self.limits.names.len();
+        if ndof == 0 || !self.dt.is_finite() || self.dt <= 0.0 {
+            return Err(shieldError::Projection("invalid joint count or dt".into()));
+        }
+        for got in [
+            action.dim(),
+            self.current_joints.len(),
+            self.limits.position_min.len(),
+            self.limits.position_max.len(),
+            self.limits.velocity_max.len(),
+            self.limits.torque_max.len(),
+        ] {
+            if got != ndof {
+                return Err(shieldError::DimensionMismatch {
+                    expected: ndof,
+                    got,
+                });
+            }
+        }
+        if !self.prev_velocity.is_empty()
+            && (self.prev_velocity.len() != ndof || self.limits.acceleration_max.len() != ndof)
+        {
+            return Err(shieldError::Projection(
+                "invalid acceleration inputs".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn velocity_range(&self, i: usize, vmax: f64) -> Result<(f64, f64)> {
+        let (mut lower, mut upper) = (-vmax, vmax);
+        if let Some(&prev) = self.prev_velocity.get(i) {
+            let da = self.limits.acceleration_max[i] * self.dt;
+            if !prev.is_finite() || !da.is_finite() || da < 0.0 {
+                return Err(shieldError::Projection(format!(
+                    "invalid acceleration on joint {i}"
+                )));
+            }
+            lower = lower.max(prev - da);
+            upper = upper.min(prev + da);
+            if lower > upper {
+                return Err(shieldError::Projection(format!(
+                    "incompatible velocity and acceleration limits on joint {i}"
+                )));
+            }
+        }
+        Ok((lower, upper))
+    }
+}
+
+/// Clamp joint velocity and acceleration together, then project one tick.
 pub struct KinematicClampProjector;
 
 impl PhysicalProjector for KinematicClampProjector {
     fn project(&self, ctx: &ProjectionContext, action: &ActionVector) -> Result<DynProposal> {
-        let ndof = ctx.current_joints.len();
-        if action.dim() != ndof {
-            return Err(shieldError::DimensionMismatch {
-                expected: ndof,
-                got: action.dim(),
-            });
-        }
-
+        ctx.validate_dimensions(action)?;
+        let ndof = action.dim();
         let mut proposed_pos = Vec::with_capacity(ndof);
         let mut clamped_vel = Vec::with_capacity(ndof);
 
         for i in 0..ndof {
             let raw_vel = action.data[i] as f64;
-            let v_max = ctx.limits.velocity_max[i];
-            let mut vel = raw_vel.clamp(-v_max, v_max);
-            if ctx.prev_velocity.len() == ndof && ctx.dt > 0.0 {
-                let a_max = ctx
-                    .limits
-                    .acceleration_max
-                    .get(i)
-                    .copied()
-                    .unwrap_or(f64::INFINITY);
-                if a_max.is_finite() {
-                    let prev = ctx.prev_velocity[i];
-                    let da = a_max * ctx.dt;
-                    vel = vel.clamp(prev - da, prev + da);
-                }
+            let q = ctx.current_joints[i];
+            let (lo, hi, vmax) = ctx.joint_envelope(i);
+            if !raw_vel.is_finite()
+                || !q.is_finite()
+                || !(lo..=hi).contains(&q)
+                || !vmax.is_finite()
+                || vmax < 0.0
+                || ctx.limits.position_min[i].is_nan()
+                || ctx.limits.position_max[i].is_nan()
+                || ctx.limits.velocity_max[i].is_nan()
+                || !ctx.limits.torque_max[i].is_finite()
+                || ctx.limits.torque_max[i] < 0.0
+            {
+                return Err(shieldError::Projection(format!(
+                    "invalid command or state on joint {i}: q={q}, bounds=[{lo}, {hi}]"
+                )));
             }
-
-            let pos = ctx.current_joints[i] + vel * ctx.dt;
-            let pos = pos.clamp(ctx.limits.position_min[i], ctx.limits.position_max[i]);
-
+            let (vmin, vmax) = ctx.velocity_range(i, vmax)?;
+            let vel = raw_vel.clamp(vmin, vmax);
             clamped_vel.push(vel);
-            proposed_pos.push(pos);
+            proposed_pos.push((q + vel * ctx.dt).clamp(lo, hi));
         }
 
         let (ee_position, ee_orientation) = if let Some(chain) = ctx.urdf_chain {

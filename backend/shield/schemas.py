@@ -113,6 +113,8 @@ class LatencyBreakdown(BaseModel):
     tf2_ms: Optional[float] = None
     arbiter_ms: float = 0.0
     shadow_ms: Optional[float] = None
+    vfv_ms: Optional[float] = None
+    native_total_ms: Optional[float] = None
     total_ms: float = 0.0
 
 
@@ -154,8 +156,14 @@ class TelemetryMessage(BaseModel):
 
     type: str = "telemetry"
     robot_id: str
+    sequence_id: int = 0
     ts_ns: int
     risk: float
     decision: str
+    safe_action: list[float] = Field(default_factory=list)
+    used_ffi: bool = False
+    current_joints: list[float] = Field(default_factory=list)
+    projected_joints: list[float] = Field(default_factory=list)
+    latency: Optional[LatencyBreakdown] = None
     ontology_ids: list[str] = Field(default_factory=list)
     scene_rev: int = 0

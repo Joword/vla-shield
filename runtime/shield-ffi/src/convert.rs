@@ -1,7 +1,8 @@
 //! Python lists ↔ shield-core types.
 
 use shield_core::action::ActionVector;
-use shield_core::arbiter::{ArbiterDecision, LatencyBreakdown};
+use shield_core::arbiter::{strongest_action, ArbiterDecision, LatencyBreakdown};
+use shield_core::ontology::RuleAction;
 use shield_core::types::JointLimits;
 
 /// `JointLimits` from flat Python lists.
@@ -39,6 +40,7 @@ pub fn make_joint_limits(
 /// Flatten an `ArbiterDecision` into something Python can swallow.
 pub struct PyDecisionSummary {
     pub decision: &'static str,
+    pub safe_action: Vec<f32>,
     pub reasons: Vec<(String, String, f32)>,
     pub latency: LatencyBreakdown,
 }
@@ -46,20 +48,29 @@ pub struct PyDecisionSummary {
 impl From<ArbiterDecision> for PyDecisionSummary {
     fn from(d: ArbiterDecision) -> Self {
         match d {
-            ArbiterDecision::Pass { latency, .. } => PyDecisionSummary {
+            ArbiterDecision::Pass { action, latency } => PyDecisionSummary {
                 decision: "PASS",
+                safe_action: action.data,
                 reasons: vec![],
                 latency,
             },
             ArbiterDecision::Block {
-                reasons, latency, ..
+                safe_fallback,
+                reasons,
+                latency,
             } => {
+                let decision = match strongest_action(&reasons) {
+                    Some(RuleAction::Clamp) => "CLAMP",
+                    Some(RuleAction::Warn) => "WARN",
+                    _ => "BLOCK",
+                };
                 let rs = reasons
                     .into_iter()
                     .map(|r| (r.ontology_id.to_string(), r.detail, r.score))
                     .collect();
                 PyDecisionSummary {
-                    decision: "BLOCK",
+                    decision,
+                    safe_action: safe_fallback.data,
                     reasons: rs,
                     latency,
                 }

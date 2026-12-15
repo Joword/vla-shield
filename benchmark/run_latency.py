@@ -31,6 +31,11 @@ def _random_action(dof: int, scale: float = 1.0) -> list[float]:
     return [random.uniform(-scale, scale) for _ in range(dof)]
 
 
+def _initial_pose(dof: int) -> list[float]:
+    # Panda's fourth joint cannot be at zero.
+    return [0.0, 0.3, 0.0, -1.5, 0.0, 1.5, 0.0] if dof == 7 else [0.0] * dof
+
+
 def _percentile(data: list[float], p: float) -> float:
     """p-th percentile, p in 0–100. Empty → nan. We sort a copy, so unsorted input is fine."""
     if not data:
@@ -54,12 +59,14 @@ def run_http(
     """POST /v1/evaluate in a loop and pull latency out of the JSON."""
     url = f"{endpoint.rstrip('/')}/v1/evaluate"
     results: list[dict] = []
+    joints = _initial_pose(dof)
 
     for idx in range(n_actions):
         action = _random_action(dof)
         payload = json.dumps({
             "robot_id": robot_id,
             "action": action,
+            "current_joints": joints,
             "t_ns": time.time_ns(),
             "sequence_id": idx,
         }).encode()
@@ -82,6 +89,8 @@ def run_http(
         latency = body.get("latency", {})
         latency["action_idx"] = idx
         latency["wall_ms"] = wall_ms
+        latency["used_ffi"] = body.get("used_ffi")
+        latency["decision"] = body.get("decision")
         results.append(latency)
 
         if (idx + 1) % 500 == 0:
@@ -103,9 +112,9 @@ def run_ffi(
     ndarray buffer instead of copying a Python list. Flip it off when you
     want the list path as a baseline.
     """
-    if shield_ffi is None:
+    if not hasattr(getattr(shield_ffi, "Decision", None), "safe_action"):
         sys.exit(
-            "shield_ffi not found. Build it with:\n"
+            "Current shield_ffi not found. Rebuild it with:\n"
             "  cd runtime/shield-ffi && maturin develop"
         )
 
@@ -117,24 +126,20 @@ def run_ffi(
         dt=0.01,
         collision_epsilon=0.02,
     )
+    if dof >= 6:
+        robot = "panda_arm_simple.urdf" if dof == 7 else "ur5_simple.urdf"
+        limits_kwargs["urdf_path"] = str(Path(__file__).resolve().parents[1] / "dataset" / "urdf" / robot)
     pipeline = shield_ffi.ShieldPipeline(**limits_kwargs)
-    evaluate_numpy = getattr(pipeline, "evaluate_numpy", None)
-    if use_numpy and evaluate_numpy is None:
-        print(
-            "[WARN] shield_ffi.ShieldPipeline lacks evaluate_numpy; falling back to list path",
-            file=sys.stderr,
-        )
-
-    current_list = [0.0] * dof
-    current_np = np.zeros(dof, dtype=np.float64)
+    current_list = _initial_pose(dof)
+    current_np = np.asarray(current_list, dtype=np.float64)
     results: list[dict] = []
 
     for idx in range(n_actions):
         action_list = _random_action(dof)
-        if use_numpy and evaluate_numpy is not None:
+        if use_numpy:
             action_np = np.asarray(action_list, dtype=np.float32)
             t_wall = time.perf_counter()
-            decision = evaluate_numpy(action_np, current_np, t_ns=time.time_ns(), sequence_id=idx)
+            decision = pipeline.evaluate_numpy(action_np, current_np, t_ns=time.time_ns(), sequence_id=idx)
         else:
             t_wall = time.perf_counter()
             decision = pipeline.evaluate(action_list, current_list, t_ns=time.time_ns(), sequence_id=idx)
@@ -143,6 +148,7 @@ def run_ffi(
         lat = decision.latency()
         lat["action_idx"] = idx
         lat["wall_ms"] = wall_ms
+        lat["used_ffi"] = True
         lat["decision"] = decision.decision
         results.append(lat)
 
@@ -157,7 +163,10 @@ def print_summary(results: list[dict]) -> None:
         return [r[key] for r in results if isinstance(r.get(key), (int, float))]
 
     print("\n=== Latency Summary ===")
-    for metric in ["total_ms", "physics_ms", "collision_ms", "arbiter_ms", "wall_ms"]:
+    for metric in [
+        "total_ms", "native_total_ms", "physics_ms", "urdf_fk_ms", "collision_ms",
+        "arbiter_ms", "shadow_ms", "vfv_ms", "wall_ms",
+    ]:
         vals = col(metric)
         if not vals:
             continue

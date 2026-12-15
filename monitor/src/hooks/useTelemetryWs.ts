@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
 import { useTelemetryStore } from "@/store/telemetry";
 
 // Cap at 8s so a flapping server doesn't get hammered.
@@ -8,11 +8,8 @@ export function useTelemetryWs(robotId: string) {
   const update = useTelemetryStore((s) => s.update);
   const setWsStatus = useTelemetryStore((s) => s.setWsStatus);
 
-  // Keep the latest updater without tearing down the socket on every render.
-  const updateRef = useRef(update);
-  updateRef.current = update;
-
   useEffect(() => {
+    if (!robotId.trim()) return;
     let closed = false;
     let ws: WebSocket | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -20,22 +17,22 @@ export function useTelemetryWs(robotId: string) {
 
     const connect = () => {
       if (closed) return;
-      setWsStatus(attempt === 0 ? "connecting" : "reconnecting");
+      setWsStatus(robotId, attempt === 0 ? "connecting" : "reconnecting");
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const url = `${protocol}//${window.location.host}/ws/telemetry/${robotId}`;
+      const url = `${protocol}//${window.location.host}/ws/telemetry/${encodeURIComponent(robotId)}`;
       const socket = new WebSocket(url);
       ws = socket;
 
       socket.onopen = () => {
         if (closed) return;
         attempt = 0;
-        setWsStatus("connected");
+        setWsStatus(robotId, "connected");
       };
 
       socket.onmessage = (event) => {
+        if (closed || ws !== socket) return;
         try {
-          const msg = JSON.parse(event.data);
-          updateRef.current(msg);
+          update(JSON.parse(event.data));
         } catch {
           // Junk frame — skip it, don't kill the socket.
         }
@@ -43,7 +40,8 @@ export function useTelemetryWs(robotId: string) {
 
       socket.onclose = () => {
         if (closed) return;
-        setWsStatus("reconnecting");
+        ws = null;
+        setWsStatus(robotId, "reconnecting");
         const delay = BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)];
         attempt += 1;
         timer = setTimeout(connect, delay);
@@ -55,14 +53,8 @@ export function useTelemetryWs(robotId: string) {
     return () => {
       closed = true;
       if (timer) clearTimeout(timer);
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.close();
-      } else if (ws) {
-        // Drop onclose first or close() would queue another reconnect.
-        ws.onclose = null;
-        ws.close();
-      }
-      setWsStatus("disconnected");
+      ws?.close();
+      setWsStatus(robotId, "disconnected");
     };
-  }, [robotId, setWsStatus]);
+  }, [robotId, setWsStatus, update]);
 }

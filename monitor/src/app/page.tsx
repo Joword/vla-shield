@@ -1,6 +1,5 @@
 "use client";
 
-import { useState } from "react";
 import Header from "@/components/Header";
 import RiskGauge from "@/components/RiskGauge";
 import EventTimeline from "@/components/EventTimeline";
@@ -12,13 +11,12 @@ import { useTelemetryStore } from "@/store/telemetry";
 import { useTelemetryWs } from "@/hooks/useTelemetryWs";
 
 export default function MonitorPage() {
-  const [robotId, setRobotId] = useState("ur5e-lab-01");
-  useTelemetryWs(robotId); // store updates land via the WS hook, not this component
-  const { risk, decision, ontologyIds, ontologyDetails } = useTelemetryStore();
+  const { robotId, selectRobot, risk, decision, ontologyIds, ontologyDetails } = useTelemetryStore();
+  useTelemetryWs(robotId);
 
   return (
     <div className="flex flex-col h-screen">
-      <Header robotId={robotId} onRobotIdChange={setRobotId} />
+      <Header robotId={robotId} onRobotIdChange={selectRobot} />
       <div className="flex flex-1 overflow-hidden">
         <div className="flex-1 min-w-0">
           <SceneView />

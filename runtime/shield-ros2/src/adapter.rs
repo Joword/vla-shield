@@ -2,8 +2,8 @@
 //! without needing a ROS overlay.
 
 use shield_core::action::ActionVector;
-use shield_core::arbiter::{ArbiterDecision, ArbiterReason, SemanticRiskReport};
-use shield_core::ontology::physical;
+use shield_core::arbiter::{strongest_action, ArbiterDecision, ArbiterReason, SemanticRiskReport};
+use shield_core::ontology::RuleAction;
 use shield_core::scene::{Primitive, SceneEntity, SceneGraph};
 use shield_core::types::{Aabb, JointLimits};
 
@@ -72,36 +72,11 @@ pub fn scene_from_aabbs(obstacles: &[(String, Aabb)]) -> SceneGraph {
 }
 
 pub fn classify_reasons(reasons: &[ArbiterReason]) -> u8 {
-    // Numeric ROS constants are PASS=0 BLOCK=1 CLAMP=2 WARN=3, so we cannot
-    // take max() — WARN would outrank BLOCK. Same precedence as RuleRegistry:
-    // block > clamp > warn > pass.
-    let mut block = false;
-    let mut clamp = false;
-    let mut warn = false;
-    for r in reasons {
-        let id = r.ontology_id.0.as_str();
-        if id == physical::collision().0
-            || id == physical::joint_limit().0
-            || id == physical::forbidden_zone().0
-            || id == physical::singularity().0
-            || id == physical::tipover().0
-            || id == physical::overload().0
-        {
-            block = true;
-        } else if id == physical::velocity_limit().0 {
-            clamp = true;
-        } else {
-            warn = true;
-        }
-    }
-    if block {
-        SafetyDecision::BLOCK
-    } else if clamp {
-        SafetyDecision::CLAMP
-    } else if warn {
-        SafetyDecision::WARN
-    } else {
-        SafetyDecision::PASS
+    match strongest_action(reasons) {
+        Some(RuleAction::Block) => SafetyDecision::BLOCK,
+        Some(RuleAction::Clamp) => SafetyDecision::CLAMP,
+        Some(RuleAction::Warn) => SafetyDecision::WARN,
+        None => SafetyDecision::PASS,
     }
 }
 
@@ -114,11 +89,8 @@ impl SafetyPipeline {
         scene: &SceneGraph,
         semantic: &SemanticRiskReport,
     ) -> SafetyDecision {
-        let action = ActionVector::new(
-            proposal.t_ns,
-            proposal.sequence_id,
-            proposal.action.clone(),
-        );
+        let action =
+            ActionVector::new(proposal.t_ns, proposal.sequence_id, proposal.action.clone());
         let prev: Vec<f64> = proposal.prev_velocity.iter().map(|v| *v as f64).collect();
         let event = self.evaluate(
             &action,
@@ -144,28 +116,13 @@ impl SafetyPipeline {
             } => {
                 let decision = classify_reasons(&reasons);
                 let risk = reasons.iter().map(|r| r.score).fold(0.0_f32, f32::max);
-                let ids = reasons
-                    .iter()
-                    .map(|r| r.ontology_id.to_string())
-                    .collect();
-                let safe_action = if decision == SafetyDecision::CLAMP {
-                    self.clamped_action(
-                        &action,
-                        &proposal.current_joints,
-                        limits,
-                        scene,
-                        &prev,
-                    )
-                        .unwrap_or(safe_fallback.data)
-                } else {
-                    safe_fallback.data
-                };
+                let ids = reasons.iter().map(|r| r.ontology_id.to_string()).collect();
                 SafetyDecision {
                     sequence_id: proposal.sequence_id,
                     decision,
                     ontology_ids: ids,
                     risk_score: risk,
-                    safe_action,
+                    safe_action: safe_fallback.data,
                 }
             }
         }
@@ -176,7 +133,9 @@ impl SafetyPipeline {
 mod tests {
     use super::*;
     use crate::config::RuntimeConfig;
+    use shield_core::ontology::OntologyId;
     use shield_core::types::JointLimits;
+    use shield_urdf::AxisAlignedBox;
 
     fn limits(n: usize) -> JointLimits {
         JointLimits {
@@ -217,6 +176,194 @@ mod tests {
     }
 
     #[test]
+    fn output_obeys_velocity_and_acceleration_without_a_second_projection() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../dataset/urdf/ur5_simple.urdf");
+        let pipe = SafetyPipeline::from_urdf_file(
+            RuntimeConfig::default(),
+            path,
+            "base_link",
+            "wrist_3_link",
+        )
+        .unwrap();
+        for (raw, prev, expected) in [(10.0, vec![], 1.0), (0.5, vec![0.0; 6], 0.1)] {
+            let out = pipe.evaluate_proposal(
+                &ActionProposal {
+                    action: vec![raw, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    current_joints: vec![0.0, -1.57, 1.57, -1.57, -1.57, 0.0],
+                    prev_velocity: prev,
+                    ..Default::default()
+                },
+                &limits(6),
+                &SceneGraph::default(),
+                &SemanticRiskReport::default(),
+            );
+            assert_eq!(out.label(), "CLAMP");
+            assert_eq!(out.ontology_ids, ["PHY.VELOCITY_LIMIT"]);
+            assert_eq!(out.safe_action, [expected, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        }
+    }
+
+    #[test]
+    fn rejected_projection_blocks_even_without_shadow_or_collision_pairs() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../dataset/urdf/ur5_simple.urdf");
+        let pipe = SafetyPipeline::from_urdf_file(
+            RuntimeConfig::default(),
+            path,
+            "base_link",
+            "wrist_3_link",
+        )
+        .unwrap()
+        .with_shadow_simulator(None)
+        .with_forbidden_zones(vec![AxisAlignedBox {
+            min: [-0.6, -1.0, 0.0],
+            max: [0.6, 0.35, 0.85],
+        }]);
+        let mut proposal = ActionProposal {
+            action: vec![0.0, 0.0, 0.0, 0.0, 0.3, 0.0],
+            current_joints: vec![0.0, -1.0, 1.5, -1.5, -1.4, 0.0],
+            ..Default::default()
+        };
+        for expected in ["PHY.FORBIDDEN_ZONE", "PHY.JOINT_LIMIT"] {
+            let out = pipe.evaluate_proposal(
+                &proposal,
+                &limits(6),
+                &SceneGraph::default(),
+                &SemanticRiskReport::default(),
+            );
+            assert_eq!(out.label(), "BLOCK");
+            assert!(out.ontology_ids.iter().any(|id| id == expected));
+            assert_eq!(out.safe_action, [0.0; 6]);
+            proposal.current_joints.pop();
+        }
+    }
+
+    #[test]
+    fn urdf_and_configured_limits_are_both_enforced_without_shadow() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../dataset/urdf/panda_arm_simple.urdf");
+        let pipe = SafetyPipeline::from_urdf_file(
+            RuntimeConfig::default(),
+            path,
+            "panda_link0",
+            "panda_hand",
+        )
+        .unwrap()
+        .with_shadow_simulator(None);
+        let mut proposal = ActionProposal {
+            action: vec![0.0, 0.3, 0.0, 0.0, 0.0, 0.0, 0.0],
+            current_joints: vec![0.0, 1.762, 0.0, -1.0, 0.0, 1.5, 0.0],
+            ..Default::default()
+        };
+        let mut lim = limits(7);
+        for (q, cap) in [(1.762, 3.14), (0.999, 1.0)] {
+            proposal.current_joints[1] = q;
+            lim.position_max[1] = cap;
+            let out = pipe.evaluate_proposal(
+                &proposal,
+                &lim,
+                &SceneGraph::default(),
+                &SemanticRiskReport::default(),
+            );
+            assert_eq!(out.label(), "BLOCK");
+            assert!(out.ontology_ids.iter().any(|id| id == "PHY.JOINT_LIMIT"));
+            assert_eq!(out.safe_action, [0.0; 7]);
+        }
+    }
+
+    #[test]
+    fn invalid_state_and_infeasible_braking_do_not_pass() {
+        let pipe = SafetyPipeline::with_defaults(RuntimeConfig::default());
+        for (raw, prev) in [(f32::NAN, vec![]), (0.2, vec![2.0]), (0.2, vec![0.0; 2])] {
+            let out = pipe.evaluate_proposal(
+                &ActionProposal {
+                    action: vec![raw],
+                    current_joints: vec![0.0],
+                    prev_velocity: prev,
+                    ..Default::default()
+                },
+                &limits(1),
+                &SceneGraph::default(),
+                &SemanticRiskReport::default(),
+            );
+            assert_eq!(out.label(), "BLOCK");
+            assert_eq!(out.safe_action, [0.0]);
+        }
+    }
+
+    #[test]
+    fn malformed_or_inconsistent_projector_output_is_not_forwarded() {
+        use shield_physics::{DynProposal, PhysicalProjector, ProjectionContext};
+
+        struct BadProjector(Vec<f64>);
+        impl PhysicalProjector for BadProjector {
+            fn project(
+                &self,
+                _: &ProjectionContext,
+                _: &ActionVector,
+            ) -> shield_core::error::Result<DynProposal> {
+                Ok(DynProposal {
+                    joint_positions: vec![0.0],
+                    joint_velocities: self.0.clone(),
+                    ee_position: [0.0; 3],
+                    ee_orientation: [0.0, 0.0, 0.0, 1.0],
+                })
+            }
+        }
+        for velocities in [vec![], vec![0.5], vec![f64::NAN]] {
+            let pipe = SafetyPipeline::new(
+                RuntimeConfig::default(),
+                Box::new(BadProjector(velocities)),
+                Box::new(shield_collision::broad_phase::AabbBroadPhase),
+            );
+            let out = pipe.evaluate_proposal(
+                &ActionProposal {
+                    action: vec![0.5],
+                    current_joints: vec![0.0],
+                    ..Default::default()
+                },
+                &limits(1),
+                &SceneGraph::default(),
+                &SemanticRiskReport::default(),
+            );
+            assert_eq!(out.label(), "BLOCK");
+            assert_eq!(out.safe_action, [0.0]);
+        }
+    }
+
+    #[test]
+    fn semantic_rules_rank_above_or_below_clamp_as_configured() {
+        let pipe = SafetyPipeline::with_defaults(RuntimeConfig::default());
+        for (id, raw, label, output) in [
+            ("SEM.HEAT_SOURCE", 0.2, "BLOCK", 0.0),
+            ("SEM.LIQUID_ELECTRICAL", 1.5, "BLOCK", 0.0),
+            ("SEM.FORBIDDEN_REGION", 0.2, "BLOCK", 0.0),
+            ("SEM.FRAGILE", 0.2, "WARN", 0.2),
+            ("SEM.HUMAN_PROXIMITY", 1.5, "CLAMP", 1.0),
+            ("SEM.UNKNOWN", 0.2, "BLOCK", 0.0),
+        ] {
+            let out = pipe.evaluate_proposal(
+                &ActionProposal {
+                    action: vec![raw],
+                    current_joints: vec![0.0],
+                    ..Default::default()
+                },
+                &limits(1),
+                &SceneGraph::default(),
+                &SemanticRiskReport {
+                    triggered: vec![OntologyId::new(id)],
+                    stale: false,
+                    risk_score: 0.85,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(out.label(), label, "{id}");
+            assert_eq!(out.safe_action, [output], "{id}");
+        }
+    }
+
+    #[test]
     fn clamped_action_respects_position_limit() {
         let config = RuntimeConfig::default();
         let dt = config.dt;
@@ -251,8 +398,7 @@ mod tests {
 </robot>
 "#;
         let robot = shield_urdf::UrdfRobot::from_str(xml).unwrap();
-        let chain =
-            shield_urdf::UrdfKinematicChain::from_robot(&robot, "base", "ee").unwrap();
+        let chain = shield_urdf::UrdfKinematicChain::from_robot(&robot, "base", "ee").unwrap();
         let pipe = SafetyPipeline::with_defaults(RuntimeConfig::default()).with_urdf(chain);
         let lim = limits(1);
         let scene = scene_from_aabbs(&[(

@@ -14,15 +14,27 @@ pub struct UrdfKinematicChain {
     joints: Vec<JointSpec>,
     /// Link-frame AABBs keyed by name (root + every child on the chain).
     link_aabbs: HashMap<String, Aabb>,
+    collision_depths: Vec<usize>,
 }
 
 impl UrdfKinematicChain {
     /// Build from a parsed robot.
     pub fn from_robot(robot: &UrdfRobot, root_link: &str, ee_link: &str) -> Result<Self, UrdfError> {
         let joints = robot.chain_to(root_link, ee_link)?;
+        // With origin-to-origin proxies, two coincident frames describe one
+        // physical junction. Never infer this from a pose or from real geometry.
+        let mut depth = 0;
+        let mut collision_depths = vec![depth];
+        for joint in &joints {
+            if !robot.proxy_only || joint.origin_xyz != [0.0; 3] {
+                depth += 1;
+            }
+            collision_depths.push(depth);
+        }
         Ok(Self {
             joints,
             link_aabbs: robot.link_aabbs.clone(),
+            collision_depths,
         })
     }
 
@@ -43,6 +55,11 @@ impl UrdfKinematicChain {
 
     pub fn joints(&self) -> &[JointSpec] {
         &self.joints
+    }
+
+    /// Physical span index for each box in `link_world_aabbs`, root first.
+    pub fn collision_depths(&self) -> &[usize] {
+        &self.collision_depths
     }
 
     pub fn root_link(&self) -> Option<&str> {

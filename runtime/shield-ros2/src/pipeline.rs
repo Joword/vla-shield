@@ -9,7 +9,7 @@ use shield_core::arbiter::{
 use shield_core::scene::SceneGraph;
 use shield_core::types::{JointLimits, RunMode};
 use shield_physics::projection::KinematicClampProjector;
-use shield_physics::{extra_physical_reasons, PhysicalProjector, ProjectionContext};
+use shield_physics::{checked_action, PhysicalProjector, ProjectionContext};
 use shield_shadow::result::ShadowResult;
 use shield_shadow::{JointSpaceSimulator, ShadowSimulator};
 use shield_urdf::{AxisAlignedBox, UrdfKinematicChain, UrdfRobot};
@@ -176,18 +176,15 @@ impl SafetyPipeline {
                 }
                 self.checker.precheck(&ctx, p)
             }
-            Err(_) => CollisionReport {
-                hit: true,
-                pairs: vec![],
-                energy_lower_bound: f64::MAX,
-            },
+            // No pose to check. checked_action records the projection error.
+            Err(_) => CollisionReport::default(),
         };
         let collision_done = Instant::now();
         let collision_ms = collision_done.duration_since(fk_done).as_secs_f64() * 1000.0;
 
         let mut shadow_owned = shadow.cloned();
         let mut shadow_ms = if shadow.is_some() { Some(0.0) } else { None };
-        if shadow_owned.is_none() {
+        if shadow_owned.is_none() && proposal.is_ok() {
             if let Some(sim) = &self.shadow_simulator {
                 let t_shadow = Instant::now();
                 let action_f64: Vec<f64> = action.data.iter().map(|v| *v as f64).collect();
@@ -197,15 +194,17 @@ impl SafetyPipeline {
         }
 
         let arbiter_start = Instant::now();
-        let extra = extra_physical_reasons(
-            action,
-            current_joints,
-            limits,
-            chain_ref,
-            proposal.as_ref().ok(),
-        );
-        let decision =
-            self.arbiter_decide(action, &collision_report, semantic, shadow_owned.as_ref(), extra);
+        let mut reasons = collision_report.into_reasons();
+        let checked = checked_action(&proj_ctx, action, &proposal, &mut reasons);
+        self.add_priors(semantic, shadow_owned.as_ref(), &mut reasons);
+        let mut decision = if self.config.mode == RunMode::Monitor {
+            ArbiterDecision::Pass {
+                action: action.clone(),
+                latency: LatencyBreakdown::default(),
+            }
+        } else {
+            ArbiterDecision::from_checked(checked, reasons, LatencyBreakdown::default())
+        };
         let arbiter_ms = arbiter_start.elapsed().as_secs_f64() * 1000.0;
 
         let total_ms = Instant::now().duration_since(t0).as_secs_f64() * 1000.0;
@@ -220,18 +219,14 @@ impl SafetyPipeline {
             total_ms,
         };
 
-        let decision = match decision {
-            ArbiterDecision::Pass { action, .. } => ArbiterDecision::Pass { action, latency },
-            ArbiterDecision::Block {
-                safe_fallback,
-                reasons,
-                ..
-            } => ArbiterDecision::Block {
-                safe_fallback,
-                reasons,
-                latency,
-            },
-        };
+        match &mut decision {
+            ArbiterDecision::Pass {
+                latency: timing, ..
+            }
+            | ArbiterDecision::Block {
+                latency: timing, ..
+            } => *timing = latency,
+        }
 
         SafetyEvent {
             event_id: uuid::Uuid::new_v4().to_string(),
@@ -244,26 +239,12 @@ impl SafetyPipeline {
         }
     }
 
-    fn arbiter_decide(
+    fn add_priors(
         &self,
-        action: &ActionVector,
-        collision: &CollisionReport,
         semantic: &SemanticRiskReport,
         shadow: Option<&ShadowResult>,
-        extra: Vec<ArbiterReason>,
-    ) -> ArbiterDecision {
-        let mut reasons = extra;
-
-        if collision.hit {
-            for pair in &collision.pairs {
-                reasons.push(ArbiterReason {
-                    ontology_id: shield_core::ontology::physical::collision(),
-                    detail: format!("pair={}:{}", pair.link, pair.obstacle),
-                    score: 1.0,
-                });
-            }
-        }
-
+        reasons: &mut Vec<ArbiterReason>,
+    ) {
         if self.config.mode != RunMode::PhysicsOnly && !semantic.stale {
             for oid in &semantic.triggered {
                 reasons.push(ArbiterReason {
@@ -290,20 +271,6 @@ impl SafetyPipeline {
                         });
                     }
                 }
-            }
-        }
-
-        if reasons.is_empty() || self.config.mode == RunMode::Monitor {
-            ArbiterDecision::Pass {
-                action: action.clone(),
-                latency: LatencyBreakdown::default(),
-            }
-        } else {
-            let fallback = ActionVector::new(action.t_ns, action.sequence_id, vec![0.0; action.dim()]);
-            ArbiterDecision::Block {
-                safe_fallback: fallback,
-                reasons,
-                latency: LatencyBreakdown::default(),
             }
         }
     }

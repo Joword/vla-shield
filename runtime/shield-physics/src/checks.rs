@@ -5,12 +5,114 @@
 //! into a generic `project()` error — FFI used to slam that into `PHY.JOINT_LIMIT`.
 
 use crate::calibration::phy_calibration;
-use crate::DynProposal;
+use crate::{DynProposal, ProjectionContext};
 use shield_core::action::ActionVector;
 use shield_core::arbiter::ArbiterReason;
+use shield_core::error::Result;
 use shield_core::ontology::physical;
 use shield_core::types::JointLimits;
 use shield_urdf::UrdfKinematicChain;
+
+/// Reconcile the raw request with the *same* projection used for collision
+/// checking. Both the ROS and FFI paths must keep rejection and clamp reasons.
+pub fn checked_action(
+    ctx: &ProjectionContext<'_>,
+    action: &ActionVector,
+    proposal: &Result<DynProposal>,
+    reasons: &mut Vec<ArbiterReason>,
+) -> ActionVector {
+    let mut output = action.clone();
+    // A custom ROS projector may return Ok with a partial or invalid pose.
+    let proposal = proposal
+        .as_ref()
+        .map_err(ToString::to_string)
+        .and_then(|p| {
+            ctx.validate_dimensions(action).map_err(|e| e.to_string())?;
+            if p.joint_positions.len() != action.dim()
+                || p.joint_velocities.len() != action.dim()
+                || !p
+                    .ee_position
+                    .iter()
+                    .chain(&p.ee_orientation)
+                    .all(|v| v.is_finite())
+            {
+                return Err("invalid projected state".into());
+            }
+            Ok(p)
+        });
+    match &proposal {
+        Err(detail) => {
+            reasons.push(ArbiterReason {
+                ontology_id: ontology_for_projection_error(detail),
+                detail: detail.clone(),
+                score: 1.0,
+            });
+            output.data.fill(0.0);
+        }
+        Ok(p) => {
+            for (i, velocity) in output.data.iter_mut().enumerate() {
+                let raw = *velocity as f64;
+                let applied = p.joint_velocities[i];
+                let (lo, hi, vmax) = ctx.joint_envelope(i);
+                let name = &ctx.limits.names[i];
+                *velocity = applied as f32;
+                let q = ctx.current_joints[i];
+                let projected = q + applied * ctx.dt;
+                let valid_speed = ctx
+                    .velocity_range(i, vmax)
+                    .is_ok_and(|(min, max)| (min..=max).contains(&applied));
+                if !velocity.is_finite()
+                    || !valid_speed
+                    || !(lo..=hi).contains(&q)
+                    || !p.joint_positions[i].is_finite()
+                    || (lo..=hi).contains(&projected)
+                        && (p.joint_positions[i] - projected).abs() > 1e-9
+                {
+                    reasons.push(ArbiterReason {
+                        ontology_id: physical::joint_limit(),
+                        detail: format!("joint={name} inconsistent projected state"),
+                        score: 1.0,
+                    });
+                    output.data.fill(0.0);
+                    break;
+                }
+                if *velocity != action.data[i] {
+                    reasons.push(ArbiterReason {
+                        ontology_id: physical::velocity_limit(),
+                        detail: format!(
+                            "joint={name} requested={raw:.4} clamped={applied:.4} rad/s"
+                        ),
+                        score: 0.6,
+                    });
+                }
+                // A raw overshoot must not disappear behind the velocity cap.
+                // Braking from a previous velocity can also produce an overshoot.
+                for pos in [
+                    q + raw * ctx.dt,
+                    projected,
+                    q + f64::from(*velocity) * ctx.dt,
+                ] {
+                    if !(lo..=hi).contains(&pos) {
+                        reasons.push(ArbiterReason {
+                            ontology_id: physical::joint_limit(),
+                            detail: format!("joint={name} projected={pos:.4} outside [{lo}, {hi}]"),
+                            score: 1.0,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    reasons.extend(extra_physical_reasons(
+        action,
+        ctx.current_joints,
+        ctx.limits,
+        ctx.urdf_chain,
+        proposal.ok(),
+    ));
+    output
+}
 
 /// Singularity / tip-over / overload reasons for a projected state.
 ///
@@ -34,7 +136,7 @@ pub fn extra_physical_reasons(
     if let Some(r) = tipover_reason(action, limits) {
         out.push(r);
     }
-    if let Some(r) = overload_reason(action, q, limits) {
+    if let Some(r) = overload_reason(action, q, limits, chain) {
         out.push(r);
     }
     out
@@ -69,8 +171,7 @@ fn singularity_reason(q: &[f64], chain: Option<&UrdfKinematicChain>) -> Option<A
 fn near_elbow_lock(q: &[f64]) -> bool {
     let cal = &phy_calibration().singularity;
     q.len() == cal.elbow_lock_dof
-        && q
-            .get(cal.elbow_lock_joint_index)
+        && q.get(cal.elbow_lock_joint_index)
             .map(|v| v.abs() < cal.elbow_lock_rad)
             .unwrap_or(false)
 }
@@ -101,6 +202,7 @@ fn overload_reason(
     action: &ActionVector,
     q: &[f64],
     limits: &JointLimits,
+    chain: Option<&UrdfKinematicChain>,
 ) -> Option<ArbiterReason> {
     let cal = &phy_calibration().overload;
     let n = action.dim();
@@ -118,7 +220,11 @@ fn overload_reason(
         };
         let gravity = cal.gravity_coeff * (n - 1 - i) as f64 * q[i].sin().abs();
         let tau = inertia * v.abs() + gravity;
-        let nominal = limits.torque_max[i];
+        let nominal = chain
+            .and_then(|arm| arm.joints().get(i))
+            .map_or(limits.torque_max[i], |j| {
+                limits.torque_max[i].min(j.limit_effort)
+            });
         if tau > nominal {
             match worst {
                 Some((_, t, _)) if tau <= t => {}
@@ -177,7 +283,9 @@ mod tests {
         let lim = limits(7, 50.0);
         let reasons = extra_physical_reasons(&action, &q, &lim, None, None);
         assert!(
-            reasons.iter().any(|r| r.ontology_id == physical::singularity()),
+            reasons
+                .iter()
+                .any(|r| r.ontology_id == physical::singularity()),
             "{reasons:?}"
         );
     }
@@ -189,7 +297,9 @@ mod tests {
         let lim = limits(7, 50.0);
         let reasons = extra_physical_reasons(&action, &q, &lim, None, None);
         assert!(
-            reasons.iter().all(|r| r.ontology_id != physical::singularity()),
+            reasons
+                .iter()
+                .all(|r| r.ontology_id != physical::singularity()),
             "{reasons:?}"
         );
     }
@@ -232,7 +342,9 @@ mod tests {
         lim.torque_max[4] = 20.0;
         let reasons = extra_physical_reasons(&action, &q, &lim, None, None);
         assert!(
-            reasons.iter().any(|r| r.ontology_id == physical::overload()),
+            reasons
+                .iter()
+                .any(|r| r.ontology_id == physical::overload()),
             "{reasons:?}"
         );
     }
@@ -247,7 +359,9 @@ mod tests {
         let lim = limits(6, 50.0);
         let reasons = extra_physical_reasons(&action, &q, &lim, None, None);
         assert!(
-            reasons.iter().all(|r| r.ontology_id != physical::overload()),
+            reasons
+                .iter()
+                .all(|r| r.ontology_id != physical::overload()),
             "{reasons:?}"
         );
     }

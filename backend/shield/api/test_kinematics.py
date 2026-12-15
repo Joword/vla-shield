@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from shield.api.kinematics import (
+    collision_pairs,
     confirm_aabb_hit,
     default_urdf_for_dof,
     fk_skeleton_for,
@@ -20,6 +21,20 @@ def test_panda_seven_dof_loads() -> None:
     assert chain.dof == 7
     skel = chain.skeleton([0.0] * 7)
     assert len(skel) == 8
+    assert chain.joints[1].upper == 1.7628
+    assert chain.joints[3].upper == -0.0698
+    assert chain.joints[6].effort == 12.0
+
+
+def test_proxy_wrist_does_not_mask_contacts_with_the_environment() -> None:
+    spec = default_urdf_for_dof(7)
+    assert spec is not None
+    chain = load_urdf_chain(str(spec[0]), spec[1], spec[2])
+    q = [0.0005, 0.3005, 0.0005, -1.4995, 0.0005, 1.5005, 0.0005]
+    assert not collision_pairs(q, [], chain)
+    ee = chain.skeleton(q)[-1]
+    box = {"id": "shelf", "min": [v - 0.03 for v in ee], "max": [v + 0.03 for v in ee]}
+    assert ("panda_hand", "shelf") in collision_pairs(q, [box], chain)
 
 
 def test_ur5_zero_pose_reaches_forward() -> None:
@@ -57,6 +72,8 @@ def test_nonadjacent_overlap_is_self_collision() -> None:
     ]
     pairs = self_collision_pairs(boxes)
     assert pairs == [("l0", "l3")]
+    assert self_collision_pairs(boxes, (0, 1, 2, 3)) == pairs
+    assert not self_collision_pairs(boxes, (0, 1, 1, 2))
 
 
 def test_confirm_deflate_drops_grazing_hit() -> None:

@@ -13,7 +13,7 @@
 //! Rust: clamp projector → URDF FK AABB sweep → inline arbiter
 //!      │
 //!      ▼
-//! PyDecision { decision: "PASS"|"BLOCK", reasons: [...], latency: {...} }
+//! PyDecision { decision: "PASS"|"CLAMP"|"WARN"|"BLOCK", safe_action, reasons, latency }
 //! ```
 //!
 //! `evaluate_numpy` already borrows contiguous ndarrays (host zero-copy).
@@ -24,21 +24,20 @@ pub mod convert;
 pub mod error;
 
 use convert::{make_joint_limits, vec_to_action, PyDecisionSummary};
-use numpy::{PyArrayMethods, PyReadonlyArray1};
+use numpy::PyReadonlyArray1;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use std::sync::{Arc, Mutex};
-#[cfg(feature = "cuda")]
-use shield_cuda::CudaCtx;
 use shield_collision::broad_phase::AabbBroadPhase;
 use shield_collision::{CollisionContext, CollisionPrechecker};
-use shield_core::arbiter::{ArbiterDecision, ArbiterReason, LatencyBreakdown};
-use shield_core::ontology::physical;
+use shield_core::arbiter::{ArbiterDecision, CollisionReport, LatencyBreakdown};
 use shield_core::scene::{Primitive, SceneEntity, SceneGraph};
 use shield_core::types::{Aabb, JointLimits};
+#[cfg(feature = "cuda")]
+use shield_cuda::CudaCtx;
 use shield_physics::projection::KinematicClampProjector;
-use shield_physics::{extra_physical_reasons, ontology_for_projection_error, PhysicalProjector, ProjectionContext};
+use shield_physics::{checked_action, PhysicalProjector, ProjectionContext};
 use shield_urdf::{AxisAlignedBox, UrdfKinematicChain, UrdfRobot};
+use std::sync::{Arc, Mutex};
 
 /// `(id, min_x, min_y, min_z, max_x, max_y, max_z, ontology_id)` from Python.
 type Obstacle = (String, f64, f64, f64, f64, f64, f64, String);
@@ -49,6 +48,9 @@ type Obstacle = (String, f64, f64, f64, f64, f64, f64, String);
 pub struct PyDecision {
     #[pyo3(get)]
     pub decision: String,
+    /// Validated joint velocities, or zero on a hard block.
+    #[pyo3(get)]
+    pub safe_action: Vec<f32>,
     /// `(ontology_id, detail, score)` tuples.
     #[pyo3(get)]
     pub reasons: Vec<(String, String, f32)>,
@@ -93,6 +95,7 @@ impl From<PyDecisionSummary> for PyDecision {
     fn from(s: PyDecisionSummary) -> Self {
         PyDecision {
             decision: s.decision.to_string(),
+            safe_action: s.safe_action,
             reasons: s.reasons,
             latency_raw: s.latency,
         }
@@ -118,7 +121,7 @@ impl From<PyDecisionSummary> for PyDecision {
 ///     t_ns=0,
 ///     sequence_id=1,
 /// )
-/// print(result.decision)  # "PASS" or "BLOCK"
+/// print(result.decision, result.safe_action)
 /// ```
 #[pyclass(name = "ShieldPipeline")]
 pub struct PyShieldPipeline {
@@ -182,16 +185,13 @@ impl PyShieldPipeline {
             torque_max,
         );
         #[cfg(feature = "cuda")]
-        let velocity_max_f32: Vec<f32> =
-            limits.velocity_max.iter().map(|v| *v as f32).collect();
+        let velocity_max_f32: Vec<f32> = limits.velocity_max.iter().map(|v| *v as f32).collect();
         #[cfg(feature = "cuda")]
-        let cuda_ctx = Mutex::new(
-            CudaCtx::new(limits.names.len()).map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "shield-cuda context init failed: {e}"
-                ))
-            })?,
-        );
+        let cuda_ctx = Mutex::new(CudaCtx::new(limits.names.len()).map_err(|e| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "shield-cuda context init failed: {e}"
+            ))
+        })?);
         let urdf_chain = load_urdf_chain(urdf_xml, urdf_path, root_link, ee_link).map_err(|e| {
             pyo3::exceptions::PyValueError::new_err(format!("URDF load failed: {e}"))
         })?;
@@ -264,13 +264,7 @@ impl PyShieldPipeline {
                 .to_vec(),
             None => Vec::new(),
         };
-        self.evaluate_impl(
-            action_slice,
-            current_slice,
-            t_ns,
-            sequence_id,
-            &prev_owned,
-        )
+        self.evaluate_impl(action_slice, current_slice, t_ns, sequence_id, &prev_owned)
     }
 
     /// Replace scene obstacles. Each tuple is
@@ -290,9 +284,9 @@ impl PyShieldPipeline {
         let Some(chain) = &self.urdf_chain else {
             return Ok(vec![]);
         };
-        let pts = chain.skeleton(&joints).map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(e.to_string())
-        })?;
+        let pts = chain
+            .skeleton(&joints)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
         Ok(pts.into_iter().map(|p| p.to_vec()).collect())
     }
 
@@ -309,9 +303,7 @@ impl PyShieldPipeline {
 impl PyShieldPipeline {
     /// Shared guts of `evaluate` / `evaluate_numpy`.
     ///
-    /// `action_in` is the **raw** unclamped VLA command. Pre-detection runs on
-    /// that so we can still surface `PHY.VELOCITY_LIMIT` / `PHY.JOINT_LIMIT`
-    /// after CUDA silently truncates the copy downstream.
+    /// Preserve the raw request for the shared physics checks, even with CUDA.
     fn evaluate_impl(
         &self,
         action_in: &[f32],
@@ -323,67 +315,35 @@ impl PyShieldPipeline {
         use std::time::Instant;
 
         let t0 = Instant::now();
-        let ndof = self.limits.names.len();
-
-        // Working copy for downstream. Starts as a clone of the raw command;
-        // CUDA pre-clamp overwrites it when that feature is on. CudaCtx skips
-        // the GPU for n < min_gpu_n (default 64), so 6–14 DoF arms stay on a
-        // scalar loop. Keep `action_in` around so pre-detection sees unclamped
-        // values.
-        let mut action_clamped: Vec<f32> = action_in.to_vec();
-
+        let raw = vec_to_action(t_ns, sequence_id, action_in.to_vec());
+        #[cfg(not(feature = "cuda"))]
+        let input = &raw;
         #[cfg(feature = "cuda")]
-        {
-            if action_in.len() == ndof {
+        let input = &{
+            let mut clamped = raw.clone();
+            if action_in.len() == self.limits.names.len() && action_in.iter().all(|v| v.is_finite())
+            {
                 if let Ok(mut ctx) = self.cuda_ctx.lock() {
-                    let _ = ctx.clamp_into(
-                        action_in,
-                        self.velocity_max_f32.as_slice(),
-                        &mut action_clamped,
-                    );
+                    if ctx
+                        .clamp_into(
+                            action_in,
+                            self.velocity_max_f32.as_slice(),
+                            &mut clamped.data,
+                        )
+                        .is_err()
+                    {
+                        clamped.data.copy_from_slice(action_in);
+                    }
                 }
             }
-        }
-
-        // Pre-detect on the UNCLAMPED action so VELOCITY_LIMIT / JOINT_LIMIT
-        // don't get hidden by the CUDA pre-clamp.
-        let mut pre_reasons: Vec<ArbiterReason> = Vec::new();
-        if action_in.len() == ndof && current_joints.len() == ndof {
-            for i in 0..ndof {
-                let raw = action_in[i] as f64;
-                let vmax = self.limits.velocity_max[i];
-                if raw.abs() > vmax {
-                    pre_reasons.push(ArbiterReason {
-                        ontology_id: physical::velocity_limit(),
-                        detail: format!(
-                            "joint={} requested={:.3} exceeds limit={:.3} rad/s",
-                            self.limits.names[i], raw, vmax
-                        ),
-                        score: 0.6,
-                    });
-                }
-                let projected = current_joints[i] + raw.clamp(-vmax, vmax) * self.dt;
-                let lo = self.limits.position_min[i];
-                let hi = self.limits.position_max[i];
-                if projected < lo || projected > hi {
-                    pre_reasons.push(ArbiterReason {
-                        ontology_id: physical::joint_limit(),
-                        detail: format!(
-                            "joint={} projected={:.3} out_of [{:.3}, {:.3}] rad",
-                            self.limits.names[i], projected, lo, hi
-                        ),
-                        score: 1.0,
-                    });
-                }
-            }
-        }
-
-        let av = vec_to_action(t_ns, sequence_id, action_clamped);
+            clamped
+        };
         let ingest_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-        let scene_guard = self.scene.lock().map_err(|_| {
-            pyo3::exceptions::PyRuntimeError::new_err("scene lock poisoned")
-        })?;
+        let scene_guard = self
+            .scene
+            .lock()
+            .map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("scene lock poisoned"))?;
         let scene = &scene_guard.scene;
         let prev_f64: Vec<f64> = prev_velocity.iter().map(|v| *v as f64).collect();
         let proj_ctx = ProjectionContext {
@@ -398,7 +358,7 @@ impl PyShieldPipeline {
         };
 
         let physics_start = Instant::now();
-        let proposal = self.projector.project(&proj_ctx, &av);
+        let proposal = self.projector.project(&proj_ctx, input);
         let physics_ms = physics_start.elapsed().as_secs_f64() * 1000.0;
 
         // FK for collision boxes runs once here so we can report its cost
@@ -417,8 +377,7 @@ impl PyShieldPipeline {
         let collision_start = Instant::now();
         let collision_report = match &proposal {
             Ok(p) => {
-                let mut ctx =
-                    CollisionContext::new(scene, &self.limits, self.collision_epsilon);
+                let mut ctx = CollisionContext::new(scene, &self.limits, self.collision_epsilon);
                 if let Some(chain) = self.urdf_chain.as_ref() {
                     ctx = ctx.with_urdf(chain);
                 }
@@ -427,49 +386,19 @@ impl PyShieldPipeline {
                 }
                 self.checker.precheck(&ctx, p)
             }
-            Err(_) => shield_core::arbiter::CollisionReport {
-                hit: true,
-                pairs: vec![],
-                energy_lower_bound: f64::MAX,
-            },
+            Err(_) => CollisionReport::default(),
         };
         let collision_ms = collision_start.elapsed().as_secs_f64() * 1000.0;
 
         let arbiter_start = Instant::now();
-        let mut reasons: Vec<ArbiterReason> = pre_reasons;
-        if collision_report.hit {
-            for pair in &collision_report.pairs {
-                reasons.push(ArbiterReason {
-                    ontology_id: physical::collision(),
-                    detail: format!("pair={}:{}", pair.link, pair.obstacle),
-                    score: 1.0,
-                });
-            }
-        }
-        // Don't slam projection errors into JOINT_LIMIT. Keep the real id so
-        // BLOCK still beats CLAMP, then layer singularity / tip-over / overload.
-        if let Err(ref e) = proposal {
-            let oid = ontology_for_projection_error(&e.to_string());
-            let already = reasons.iter().any(|r| r.ontology_id == oid);
-            if !already {
-                reasons.push(ArbiterReason {
-                    ontology_id: oid,
-                    detail: e.to_string(),
-                    score: 1.0,
-                });
-            }
-        }
-        reasons.extend(extra_physical_reasons(
-            &vec_to_action(t_ns, sequence_id, action_in.to_vec()),
-            current_joints,
-            &self.limits,
-            self.urdf_chain.as_ref(),
-            proposal.as_ref().ok(),
-        ));
+        let mut reasons = collision_report.into_reasons();
+        let checked = checked_action(&proj_ctx, &raw, &proposal, &mut reasons);
+        let decision = ArbiterDecision::from_checked(checked, reasons, LatencyBreakdown::default());
+        let mut summary = PyDecisionSummary::from(decision);
         let arbiter_ms = arbiter_start.elapsed().as_secs_f64() * 1000.0;
 
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let latency = LatencyBreakdown {
+        summary.latency = LatencyBreakdown {
             ingest_ms,
             urdf_fk_ms,
             physics_ms,
@@ -480,24 +409,6 @@ impl PyShieldPipeline {
             total_ms,
         };
 
-        let decision = if reasons.is_empty() {
-            ArbiterDecision::Pass {
-                action: av,
-                latency,
-            }
-        } else {
-            ArbiterDecision::Block {
-                safe_fallback: shield_core::action::ActionVector::new(
-                    t_ns,
-                    sequence_id,
-                    vec![0.0f32; current_joints.len()],
-                ),
-                reasons,
-                latency,
-            }
-        };
-
-        let summary = PyDecisionSummary::from(decision);
         Ok(PyDecision::from(summary))
     }
 }

@@ -10,6 +10,7 @@ export interface LatencyBreakdown {
   tf2_ms: number | null;
   arbiter_ms: number;
   shadow_ms: number | null;
+  vfv_ms?: number;
   total_ms: number;
 }
 
@@ -30,6 +31,7 @@ export interface HistoryEntry {
 }
 
 export interface TelemetryState {
+  robotId: string;
   wsStatus: WsStatus;
   risk: number;
   decision: string;
@@ -46,11 +48,13 @@ export interface TelemetryState {
   latencyBreakdown: LatencyBreakdown | null;
   history: HistoryEntry[];
   latencyHistory: { ts: number; total_ms: number }[];
-  setWsStatus: (status: WsStatus) => void;
+  selectRobot: (id: string) => void;
+  setWsStatus: (id: string, status: WsStatus) => void;
   update: (msg: TelemetryMessage) => void;
 }
 
 export interface TelemetryMessage {
+  robot_id: string;
   risk: number;
   decision: string;
   ontology_ids: string[];
@@ -80,10 +84,11 @@ function asVec3List(pts: number[][] | undefined): Vec3[] {
     .filter((p): p is Vec3 => p !== null);
 }
 
-export const useTelemetryStore = create<TelemetryState>((set) => ({
-  wsStatus: "disconnected",
+const emptyTelemetry = (robotId: string) => ({
+  robotId,
+  wsStatus: "disconnected" as WsStatus,
   risk: 0,
-  decision: "PASS",
+  decision: "WAITING",
   ontologyIds: [],
   ontologyDetails: {},
   sceneRev: 0,
@@ -97,9 +102,16 @@ export const useTelemetryStore = create<TelemetryState>((set) => ({
   latencyBreakdown: null,
   history: [],
   latencyHistory: [],
-  setWsStatus: (wsStatus) => set({ wsStatus }),
+});
+
+export const useTelemetryStore = create<TelemetryState>((set) => ({
+  ...emptyTelemetry("ur5e-lab-01"),
+  // Change the ID and clear sticky pose, verdict and history in a single render.
+  selectRobot: (id) => set((s) => (id === s.robotId ? s : emptyTelemetry(id))),
+  setWsStatus: (id, wsStatus) => set((s) => (id === s.robotId ? { wsStatus } : s)),
   update: (msg) =>
     set((state) => {
+      if (msg.robot_id !== state.robotId) return state;
       const entry: HistoryEntry = {
         ts: msg.ts_ns,
         risk: msg.risk,
@@ -124,7 +136,7 @@ export const useTelemetryStore = create<TelemetryState>((set) => ({
       return {
         risk: msg.risk,
         decision: msg.decision,
-        ontologyIds: msg.ontology_ids,
+        ontologyIds: entry.ontologyIds,
         ontologyDetails: msg.ontology_details ?? {},
         sceneRev: msg.scene_rev,
         tsNs: msg.ts_ns,
@@ -133,7 +145,7 @@ export const useTelemetryStore = create<TelemetryState>((set) => ({
         // Pose fields are sticky — a partial frame shouldn't blank the 3D view.
         skeleton: msg.skeleton ? asVec3List(msg.skeleton) : state.skeleton,
         shadowPath: msg.shadow_path ? asVec3List(msg.shadow_path) : state.shadowPath,
-        ee: msg.ee ? asVec3(msg.ee) : state.ee,
+        ee: msg.ee === undefined ? state.ee : asVec3(msg.ee),
         zones: msg.zones ?? state.zones,
         latencyBreakdown: msg.latency ?? state.latencyBreakdown,
         history,

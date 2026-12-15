@@ -98,7 +98,10 @@ impl CollisionPrechecker for AabbBroadPhase {
             }
         }
 
-        pairs.extend(crate::narrow_phase::self_collision_pairs(&raw_boxes));
+        pairs.extend(crate::narrow_phase::self_collision_pairs_at_depths(
+            &raw_boxes,
+            ctx.urdf_chain.map(|chain| chain.collision_depths()),
+        ));
 
         CollisionReport {
             hit: !pairs.is_empty(),
@@ -338,6 +341,35 @@ mod tests {
                 .map(|p| (p.link.as_str(), p.obstacle.as_str()))
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn panda_wrist_proxies_are_adjacent_but_still_hit_scene_obstacles() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../dataset/urdf/panda_arm_simple.urdf");
+        let robot = UrdfRobot::from_file(path).unwrap();
+        let chain = UrdfKinematicChain::from_robot(&robot, "panda_link0", "panda_hand").unwrap();
+        let lim = limits(7);
+        let scene = SceneGraph::default();
+        let ctx = CollisionContext::new(&scene, &lim, 0.02).with_urdf(&chain);
+        for q in [
+            vec![0.0005, 0.3005, 0.0005, -1.4995, 0.0005, 1.5005, 0.0005],
+            vec![0.2, 0.1, 0.0, -1.2, 0.003, 1.4, 0.7],
+        ] {
+            let ee = chain.ee_position(&q).unwrap();
+            let proposal = DynProposal {
+                joint_positions: q,
+                joint_velocities: vec![0.0; 7],
+                ee_position: ee,
+                ee_orientation: [0.0, 0.0, 0.0, 1.0],
+            };
+            assert!(!AabbBroadPhase.precheck(&ctx, &proposal).hit);
+            let mut occupied = test_scene();
+            occupied.entities[0].aabb = Aabb::new(ee, ee).inflated(0.03);
+            let occupied_ctx = CollisionContext::new(&occupied, &lim, 0.02).with_urdf(&chain);
+            let report = AabbBroadPhase.precheck(&occupied_ctx, &proposal);
+            assert!(report.pairs.iter().any(|p| p.link == "panda_hand" && p.obstacle == "shelf"));
+        }
     }
 
     #[test]

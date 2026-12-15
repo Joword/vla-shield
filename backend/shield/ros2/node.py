@@ -102,6 +102,7 @@ class ShieldRosNode:
             "topic": "/vla_shield/decision",
             "sequence_id": out["sequence_id"],
             "decision": out["decision"],
+            "safe_action_data": list(out["safe_action"]),
             "ontology_ids": list(out["ontology_ids"]),
             "risk": out["risk"],
             "telemetry_topic": "/vla_shield/telemetry",

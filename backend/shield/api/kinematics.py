@@ -117,9 +117,10 @@ _SYNTH_RADIUS = 0.045
 
 def default_urdf_for_dof(dof: int) -> tuple[Path, str, str] | None:
     """Bundled Panda (7) or UR5 (6, and 8+ mobile stacks using the arm prefix)."""
-    if dof == 7 and PANDA_URDF.is_file():
+    # A missing asset must fail evaluation, not select a different robot.
+    if dof == 7:
         return PANDA_URDF, "panda_link0", "panda_hand"
-    if dof >= 6 and UR5_URDF.is_file():
+    if dof >= 6:
         return UR5_URDF, "base_link", "wrist_3_link"
     return None
 
@@ -192,6 +193,10 @@ class _Joint:
     origin_xyz: list[float]
     origin_rpy: list[float]
     axis: list[float]
+    lower: float = -math.inf
+    upper: float = math.inf
+    velocity: float = math.inf
+    effort: float = math.inf
 
 
 @dataclass
@@ -201,6 +206,7 @@ class UrdfChain:
     joints: list[_Joint]
     root: str
     ee: str
+    collision_depths: tuple[int, ...] = ()
 
     @property
     def dof(self) -> int:
@@ -230,23 +236,17 @@ class UrdfChain:
     def link_aabbs(  # pylint: disable=too-many-locals
         self, q: list[float], radius: float = _SYNTH_RADIUS
     ) -> list[tuple[str, list[float], list[float]]]:
-        """Fat world AABBs per link at q — origin-to-next plus radius."""
+        """Transform each padded local span into a world AABB, as in shield-urdf."""
         frames = self.frames(q)
         boxes: list[tuple[str, list[float], list[float]]] = []
         for idx, (name, m) in enumerate(frames):
-            if idx + 1 < len(self.joints):
-                span = self.joints[idx].origin_xyz if idx == 0 else self.joints[idx].origin_xyz
-            else:
-                span = [0.06, 0.0, 0.0]
-            # origin + next (or span) plus radius. Fat on purpose.
-            ox, oy, oz = m[0][3], m[1][3], m[2][3]
-            if idx + 1 < len(frames):
-                nxt = frames[idx + 1][1]
-                nx, ny, nz = nxt[0][3], nxt[1][3], nxt[2][3]
-            else:
-                nx, ny, nz = ox + span[0], oy + span[1], oz + span[2]
-            mn = [min(ox, nx) - radius, min(oy, ny) - radius, min(oz, nz) - radius]
-            mx = [max(ox, nx) + radius, max(oy, ny) + radius, max(oz, nz) + radius]
+            span = self.joints[idx].origin_xyz if idx < self.dof else [0.06, 0.0, 0.0]
+            mn, mx = [], []
+            for row in m[:3]:
+                center = row[3] + sum(row[k] * span[k] * 0.5 for k in range(3))
+                half = sum(abs(row[k]) * (abs(span[k]) * 0.5 + radius) for k in range(3))
+                mn.append(center - half)
+                mx.append(center + half)
             boxes.append((name, mn, mx))
         return boxes
 
@@ -279,6 +279,17 @@ def load_urdf_chain(path: str, root: str, ee: str) -> UrdfChain:
         child_el = node.find("child")
         origin = node.find("origin")
         axis = node.find("axis")
+        limit = node.find("limit")
+        bounds = {} if limit is None else {
+            key: float(limit.attrib[key])
+            for key in ("lower", "upper", "velocity", "effort")
+            if key in limit.attrib
+        }
+        if not all(math.isfinite(v) for v in bounds.values()):
+            raise ValueError(f"invalid limits on {node.get('name')}")
+        if (bounds.get("lower", -math.inf) > bounds.get("upper", math.inf)
+                or bounds.get("velocity", 0.0) < 0 or bounds.get("effort", 0.0) < 0):
+            raise ValueError(f"invalid limits on {node.get('name')}")
         parent = "" if parent_el is None else parent_el.attrib.get("link", "")
         child = "" if child_el is None else child_el.attrib.get("link", "")
         joints[node.attrib.get("name", "")] = _Joint(
@@ -288,9 +299,15 @@ def load_urdf_chain(path: str, root: str, ee: str) -> UrdfChain:
             origin_xyz=_vec3(None if origin is None else origin.attrib.get("xyz")),
             origin_rpy=_vec3(None if origin is None else origin.attrib.get("rpy")),
             axis=_vec3(None if axis is None else axis.attrib.get("xyz"), (0.0, 0.0, 1.0)),
+            **bounds,
         )
     chain = _chain_between(joints, root, ee)
-    return UrdfChain(joints=chain, root=root, ee=ee)
+    # Co-located rotations have no intervening span in a geometry-free chain.
+    proxy_only = robot.find(".//collision") is None and robot.find(".//visual") is None
+    depths = [0]
+    for joint in chain:
+        depths.append(depths[-1] + int(not proxy_only or any(joint.origin_xyz)))
+    return UrdfChain(joints=chain, root=root, ee=ee, collision_depths=tuple(depths))
 
 
 # Same skip / joint-graze deflate as runtime/shield-collision/src/narrow_phase.rs.
@@ -336,14 +353,17 @@ def confirm_aabb_hit(
 
 def self_collision_pairs(
     boxes: list[tuple[str, list[float], list[float]]],
+    depths: tuple[int, ...] = (),
 ) -> list[tuple[str, str]]:
-    """Non-adjacent link vs link. Chain order; skip parent/child."""
+    """Skip the two adjacent physical spans, not arbitrary frames at the same pose."""
     n = len(boxes)
     hits: list[tuple[str, str]] = []
     if n < SELF_SKIP_ADJACENT + 2:
         return hits
     for i in range(n):
         for j in range(i + 1 + SELF_SKIP_ADJACENT, n):
+            if len(depths) == n and depths[j] - depths[i] <= SELF_SKIP_ADJACENT:
+                continue
             if confirm_aabb_hit(boxes[i][1], boxes[i][2], boxes[j][1], boxes[j][2], SELF_DEFLATE):
                 hits.append((boxes[i][0], boxes[j][0]))
     return hits
@@ -380,12 +400,14 @@ def collision_pairs(
     hits: list[tuple[str, str]] = []
     deflate = max(0.0, epsilon * 0.25)
     for link, mn, mx in boxes:
+        mn = [v - epsilon for v in mn]
+        mx = [v + epsilon for v in mx]
         for obs in scene:
             omin = [float(v) for v in obs["min"]]
             omax = [float(v) for v in obs["max"]]
             if confirm_aabb_hit(mn, mx, omin, omax, deflate):
                 hits.append((link, str(obs.get("label") or obs.get("id") or "obstacle")))
-    hits.extend(self_collision_pairs(boxes))
+    hits.extend(self_collision_pairs(boxes, chain.collision_depths if chain else ()))
     return hits
 
 
@@ -411,21 +433,27 @@ def forbidden_zone_hits(
 
 
 def parse_obstacles(raw: object) -> list[dict]:
-    """Evaluate-payload obstacle dicts. Empty / junk → no collision scene."""
-    if not isinstance(raw, list) or not raw:
+    """A malformed obstacle is not evidence that the workspace is empty."""
+    if raw is None:
         return []
+    if not isinstance(raw, list):
+        raise ValueError("obstacles must be a list")
     out: list[dict] = []
     for item in raw:
         if not isinstance(item, dict):
-            continue
+            raise ValueError("invalid obstacle")
         mn = item.get("min")
         mx = item.get("max")
         if not (isinstance(mn, list) and isinstance(mx, list) and len(mn) == 3 and len(mx) == 3):
-            continue
+            raise ValueError("obstacle bounds must have three coordinates")
+        lower = [float(v) for v in mn]
+        upper = [float(v) for v in mx]
+        if not all(math.isfinite(a) and math.isfinite(b) and a <= b for a, b in zip(lower, upper)):
+            raise ValueError("invalid obstacle bounds")
         out.append(
             {
-                "min": [float(v) for v in mn],
-                "max": [float(v) for v in mx],
+                "min": lower,
+                "max": upper,
                 "label": str(item.get("label") or item.get("id") or "obstacle"),
                 "ontology_id": str(item.get("ontology_id") or "PHY.COLLISION"),
             }

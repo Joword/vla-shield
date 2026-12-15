@@ -28,3 +28,15 @@ def test_inprocess_node_pass_without_rclpy() -> None:
     assert out["decision"] == "PASS"
     assert out["topic"] == "/vla_shield/decision"
     assert rclpy_available() is node.rclpy_available
+
+
+def test_inprocess_node_emits_only_checked_commands() -> None:
+    node = ShieldRosNode()
+    action = [10.0] + [0.0] * 5
+    missing = node.on_action(action)
+    assert missing["decision"] == "BLOCK"
+    assert missing["safe_action_data"] == [0.0] * 6
+    node.on_joint_state([0.0, -1.57, 1.57, -1.57, -1.57, 0.0])
+    clamped = node.on_action(action)
+    assert clamped["decision"] == "CLAMP"
+    assert clamped["safe_action_data"] == [1.0] + [0.0] * 5

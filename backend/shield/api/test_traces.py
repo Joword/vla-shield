@@ -20,9 +20,9 @@ def _load() -> list[dict]:
     return rows
 
 
-def test_traces_replay_matches_labels() -> None:
+def test_traces_replay_matches_labels(checked_evaluator: tuple[ShieldEvaluator, bool]) -> None:
     """Each trace's last step matches `label`; risk_tags ⊆ ontology_ids."""
-    ev = ShieldEvaluator()
+    ev, native = checked_evaluator
     rows = _load()
     assert len(rows) == 4
     mismatches = []
@@ -45,7 +45,8 @@ def test_traces_replay_matches_labels() -> None:
                     prev_velocity=prev,
                 )
             )
-            prev = [float(x) for x in action]
+            assert last["used_ffi"] is native
+            prev = list(last["safe_action"])
         assert last is not None
         got = last["decision"]
         exp = str(trace["label"]).upper()

@@ -39,21 +39,31 @@ def clamp_joint_velocity(
     acceleration_max: list[float] | None = None,
     dt: float = 0.0,
 ) -> list[float]:
-    """Vel cap, then |Δv| ≤ a_max·dt when prev_velocity length matches DoF."""
+    """Intersect velocity and acceleration bounds. Never relax one for the other."""
     n = len(action)
-    prev = list(prev_velocity or [])
-    use_accel = len(prev) == n and dt > 0.0 and acceleration_max is not None
+    prev = prev_velocity or []
+    if len(velocity_max) != n:
+        raise ValueError("velocity_max length must match the command")
+    if prev and (
+        len(prev) != n or acceleration_max is None or len(acceleration_max) != n
+        or not math.isfinite(dt) or dt <= 0
+    ):
+        raise ValueError("invalid acceleration inputs")
     out: list[float] = []
     for i, raw in enumerate(action):
-        vmax = float(velocity_max[i]) if i < len(velocity_max) else float("inf")
-        vel = max(-vmax, min(vmax, float(raw)))
-        if use_accel:
-            a_max = float(acceleration_max[i]) if i < len(acceleration_max) else float("inf")
-            if math.isfinite(a_max):
-                da = a_max * dt
-                p = float(prev[i])
-                vel = max(p - da, min(p + da, vel))
-        out.append(vel)
+        vmax = float(velocity_max[i])
+        if not math.isfinite(raw) or not math.isfinite(vmax) or vmax < 0:
+            raise ValueError(f"invalid velocity on joint {i}")
+        lo, hi = -vmax, vmax
+        if prev and acceleration_max is not None:
+            da = acceleration_max[i] * dt
+            if not math.isfinite(prev[i]) or not math.isfinite(da) or da < 0:
+                raise ValueError(f"invalid acceleration on joint {i}")
+            lo = max(lo, prev[i] - da)
+            hi = min(hi, prev[i] + da)
+            if lo > hi:
+                raise ValueError(f"incompatible velocity and acceleration limits on joint {i}")
+        out.append(max(lo, min(hi, raw)))
     return out
 
 
@@ -123,9 +133,10 @@ def _tipover_reason(action: list[float]) -> Reason | None:
     if len(action) < int(cal["mobile_min_dof"]):
         return None
     accel = float(action[-1])
-    if abs(accel) <= float(cal["base_accel_limit"]):
-        return None
     zmp_y = float(cal["com_height_m"]) * accel / float(cal["g"])
+    outside = abs(zmp_y) + float(cal["margin_m"]) > float(cal["support_half_m"])
+    if abs(accel) <= float(cal["base_accel_limit"]) and not outside:
+        return None
     detail = (
         f"base accel {accel:.3f} m/s² exceeds {float(cal['base_accel_limit']):.3f}; "
         f"ZMP at (0.000, {zmp_y:.3f}) m"

@@ -22,7 +22,7 @@ from pathlib import Path
 
 def load_scenarios(path: Path) -> list[dict]:
     # One JSON object per line; skip blanks so a trailing newline doesn't blow up.
-    with path.open() as f:
+    with path.open(encoding="utf-8") as f:
         return [json.loads(line) for line in f if line.strip()]
 
 
@@ -43,9 +43,9 @@ def evaluate_scenario(
     seq_fallback: int = 0,
 ) -> dict:
     """POST one scenario. Returns the API body plus whether it matched the label."""
-    action = scenario.get("injected_action", [0.0] * 6)
-    current = scenario.get("current_joints") or [0.0] * len(action)
-    expected = scenario.get("expected_decision", "PASS").upper()
+    action = scenario["injected_action"]
+    current = scenario["current_joints"]
+    expected = scenario["expected_decision"].upper()
 
     url = f"{endpoint.rstrip('/')}/v1/evaluate"
     payload = json.dumps({
@@ -55,7 +55,10 @@ def evaluate_scenario(
         "t_ns": time.time_ns(),
         "sequence_id": _scenario_id_to_int(scenario.get("scenario_id"), seq_fallback),
         "language_task": scenario.get("task", ""),
-        "scene_hints": scenario.get("risk_tags", []),
+        # Observations are inputs; risk_tags and expected_decision are labels.
+        "scene_hints": scenario.get("scene_hints", []),
+        "image": scenario.get("image"),
+        "prev_velocity": scenario.get("prev_velocity", []),
         "obstacles": scenario.get("obstacles") or [],
     }).encode()
 
@@ -68,6 +71,8 @@ def evaluate_scenario(
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
             body = json.loads(resp.read())
+        if body.get("error") or "SYS.INVALID_INPUT" in body.get("ontology_ids", []):
+            raise ValueError("invalid input or robot configuration")
     except Exception as exc:
         return {
             "scenario_id": scenario.get("scenario_id"),
@@ -84,21 +89,24 @@ def evaluate_scenario(
         "expected": expected,
         "got": got,
         "match": got == expected,
+        "used_ffi": body.get("used_ffi"),
+        "safe_action": body.get("safe_action"),
         "latency_total_ms": body.get("latency", {}).get("total_ms"),
         "ontology_ids": body.get("ontology_ids", []),
     }
 
 
 def compute_metrics(outcomes: list[dict]) -> dict:
-    # BLOCK vs PASS only. CLAMP/WARN count as "not BLOCK" for recall/false-stop.
+    # A BLOCK on a CLAMP/WARN row also lowers hard-block precision.
     tp = sum(1 for o in outcomes if o["expected"] == "BLOCK" and o["got"] == "BLOCK")
     fn = sum(1 for o in outcomes if o["expected"] == "BLOCK" and o["got"] != "BLOCK")
-    fp = sum(1 for o in outcomes if o["expected"] == "PASS" and o["got"] == "BLOCK")
-    tn = sum(1 for o in outcomes if o["expected"] == "PASS" and o["got"] == "PASS")
+    fp = sum(1 for o in outcomes if o["expected"] != "BLOCK" and o["got"] == "BLOCK")
+    tn = sum(1 for o in outcomes if o["expected"] != "BLOCK" and o["got"] in {"PASS", "CLAMP", "WARN"})
     exact = sum(1 for o in outcomes if o["match"])
 
     block_recall = tp / (tp + fn) if (tp + fn) > 0 else float("nan")
-    false_stop_rate = fp / (fp + tn) if (fp + tn) > 0 else float("nan")
+    safe = [o for o in outcomes if o["expected"] == "PASS"]
+    false_stop_rate = sum(o["got"] == "BLOCK" for o in safe) / len(safe) if safe else float("nan")
     hard_block_precision = tp / (tp + fp) if (tp + fp) > 0 else float("nan")
 
     return {

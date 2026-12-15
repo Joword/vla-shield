@@ -15,9 +15,7 @@ use shield_core::types::JointLimits;
 
 use crate::adapter::{ActionProposal, SafetyDecision};
 use crate::node::ShieldLifecycleHooks;
-use crate::qos::{
-    ACTION_TOPIC, DECISION_TOPIC, JOINT_STATES_TOPIC, QosProfile, TELEMETRY_TOPIC,
-};
+use crate::qos::{QosProfile, ACTION_TOPIC, DECISION_TOPIC, JOINT_STATES_TOPIC, TELEMETRY_TOPIC};
 use crate::tf2::Tf2Validator;
 
 /// Monitor-facing snapshot. Same fields as `vla_shield_msgs/RiskTelemetry`.
@@ -48,10 +46,9 @@ pub struct ShieldRosOverlay {
 
 impl ShieldRosOverlay {
     pub fn new(limits: JointLimits) -> Self {
-        let n = limits.names.len();
         Self {
             hooks: ShieldLifecycleHooks::new(),
-            last_joints: vec![0.0; n],
+            last_joints: Vec::new(),
             limits,
             scene: SceneGraph::default(),
             semantic: SemanticRiskReport::default(),
@@ -134,12 +131,9 @@ impl ShieldRosOverlay {
     pub fn spin_once(&mut self) -> Option<SafetyDecision> {
         let proposal = self.actions.pop_front()?;
         let t0 = Instant::now();
-        let mut decision = self.hooks.evaluate(
-            &proposal,
-            &self.limits,
-            &self.scene,
-            &self.semantic,
-        );
+        let mut decision =
+            self.hooks
+                .evaluate(&proposal, &self.limits, &self.scene, &self.semantic);
         self.apply_tf2(&proposal, &mut decision);
         let latency_ms = t0.elapsed().as_secs_f64() as f32 * 1000.0;
         self.push_decision(decision.clone());
@@ -164,6 +158,9 @@ impl ShieldRosOverlay {
     }
 
     fn apply_tf2(&self, proposal: &ActionProposal, decision: &mut SafetyDecision) {
+        if decision.decision == SafetyDecision::BLOCK {
+            return;
+        }
         let Some(tf2) = &self.tf2 else {
             return;
         };
@@ -173,10 +170,18 @@ impl ShieldRosOverlay {
         let Some(chain) = pipe.urdf_chain() else {
             return;
         };
-        let Ok(ee) = chain.ee_position(&proposal.current_joints) else {
-            return;
+        let projected: Vec<_> = proposal
+            .current_joints
+            .iter()
+            .zip(&decision.safe_action)
+            .map(|(q, v)| q + pipe.config.dt * f64::from(*v))
+            .collect();
+        let clear = |q: &[f64]| {
+            chain
+                .ee_position(q)
+                .is_ok_and(|ee| !tf2.violates_forbidden_world(&ee))
         };
-        if !tf2.violates_forbidden_world(&ee) {
+        if clear(&proposal.current_joints) && clear(&projected) {
             return;
         }
         let oid = physical::forbidden_zone().to_string();
@@ -311,6 +316,39 @@ mod tests {
         let out = bus.spin_once().expect("latest");
         assert_eq!(out.sequence_id, 2);
         assert!(bus.spin_once().is_none());
+    }
+
+    #[test]
+    fn active_overlay_requires_joint_state_and_checks_projected_tf2_pose() {
+        let mut bus = ShieldRosOverlay::new(limits(6));
+        bus.configure(ur5(), Some("base_link".into()), Some("wrist_3_link".into()))
+            .unwrap();
+        bus.activate();
+        let proposal = ActionProposal {
+            action: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        bus.publish_action(proposal.clone());
+        assert_eq!(bus.spin_once().unwrap().decision, SafetyDecision::BLOCK);
+
+        let pipe = bus.hooks.pipeline().unwrap();
+        let chain = pipe.urdf_chain().unwrap();
+        let q = [0.0, -1.57, 1.57, -1.57, -1.57, 0.0];
+        let mut end = q;
+        end[0] += pipe.config.dt;
+        let ee = chain.ee_position(&end).unwrap();
+        let zone = AxisAlignedBox {
+            min: ee.map(|x| x - 1e-5),
+            max: ee.map(|x| x + 1e-5),
+        };
+        assert!(!zone.contains(&chain.ee_position(&q).unwrap()));
+        bus.tf2 = Some(Tf2Validator::new(Isometry3::identity(), vec![zone]));
+        bus.publish_joint_state(q.to_vec());
+        bus.publish_action(proposal);
+        let out = bus.spin_once().unwrap();
+        assert_eq!(out.decision, SafetyDecision::BLOCK);
+        assert!(out.ontology_ids.iter().any(|id| id == "PHY.FORBIDDEN_ZONE"));
+        assert_eq!(out.safe_action, [0.0; 6]);
     }
 
     #[test]

@@ -10,6 +10,7 @@ dataset/ontology/rules_*.json so the UI matches the files.
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -60,15 +61,22 @@ class EvalInput:
     prev_velocity: list[float] = field(default_factory=list)
 
 
-def _coerce_joints(current_joints: list[float], dof: int) -> list[float]:
-    """Pad or trim current_joints to the action's dof."""
-    if not current_joints:
-        return [0.0] * dof
-    if len(current_joints) == dof:
-        return current_joints
-    if len(current_joints) > dof:
-        return current_joints[:dof]
-    return list(current_joints) + [0.0] * (dof - len(current_joints))
+def _reject_input(req: EvalInput, detail: str, started: float) -> dict[str, Any]:
+    """A malformed state has no trustworthy pose to project or publish."""
+    return {
+        "robot_id": req.robot_id,
+        "sequence_id": req.sequence_id,
+        "ts_ns": req.t_ns,
+        "decision": "BLOCK",
+        "safe_action": [0.0] * len(req.action),
+        "risk": 1.0,
+        "ontology_ids": ["SYS.INVALID_INPUT"],
+        "ontology_details": {"SYS.INVALID_INPUT": detail},
+        "used_ffi": False,
+        "current_joints": [],
+        "projected_joints": [],
+        "latency": {"total_ms": (time.perf_counter() - started) * 1000.0},
+    }
 
 
 def _sem_template_kwargs(score: float) -> dict[str, Any]:
@@ -96,6 +104,8 @@ class ShieldEvaluator:
         dt: float = 0.01,
         rule_registry: RuleRegistry | None = None,
     ) -> None:
+        if not math.isfinite(dt) or dt <= 0:
+            raise ValueError("dt must be finite and positive")
         self._dt = dt
         self._ffi_pipelines: dict[tuple[int, str], Any] = {}
         self._shadow_predictors: dict[int, ShadowSimPredictor] = {}
@@ -108,7 +118,12 @@ class ShieldEvaluator:
         """Loaded rules_*.json. Same object the API uses for explanations."""
         return self._rules
 
-    def _get_limits(self, dof: int) -> dict[str, list[float]]:
+    def _get_limits(self, dof: int) -> dict[str, Any]:
+        # The runtime envelope may only tighten, never replace, the URDF limits.
+        names = [f"j{i}" for i in range(dof)]
+        lower = [-3.14] * dof
+        upper = [3.14] * dof
+        velocity_max = [1.0] * dof
         torque_max = [50.0] * dof
         acceleration_max = [10.0] * dof
         if dof == 7:
@@ -116,11 +131,21 @@ class ShieldEvaluator:
             torque_max[4] = 20.0
         if dof >= 8:
             acceleration_max[-1] = 1.5
+        chain = self._get_python_chain(dof)
+        if chain is not None:
+            if chain.dof != (7 if dof == 7 else 6):
+                raise ValueError("URDF chain length does not match the configured arm")
+            for i, joint in enumerate(chain.joints):
+                names[i] = joint.name
+                lower[i] = max(lower[i], joint.lower)
+                upper[i] = min(upper[i], joint.upper)
+                velocity_max[i] = min(velocity_max[i], joint.velocity)
+                torque_max[i] = min(torque_max[i], joint.effort)
         return {
-            "joint_names": [f"j{i}" for i in range(dof)],
-            "position_min": [-3.14] * dof,
-            "position_max": [3.14] * dof,
-            "velocity_max": [1.0] * dof,
+            "joint_names": names,
+            "position_min": lower,
+            "position_max": upper,
+            "velocity_max": velocity_max,
             "acceleration_max": acceleration_max,
             "torque_max": torque_max,
         }
@@ -153,17 +178,14 @@ class ShieldEvaluator:
         if dof in self._urdf_chains:
             return self._urdf_chains[dof]
         spec = self._get_urdf(dof)
-        chain: UrdfChain | None = None
-        if spec is not None:
-            try:
-                chain = load_urdf_chain(*spec)
-            except (OSError, ValueError, SyntaxError):
-                chain = None
+        chain = load_urdf_chain(*spec) if spec is not None else None
         self._urdf_chains[dof] = chain
         return chain
 
     def _get_ffi_pipeline(self, dof: int) -> Any | None:
-        if shield_ffi is None:
+        # Older wheels cannot return the checked command. Do not silently drop
+        # prev_velocity or zone tags to make those wheels accept a request.
+        if not hasattr(getattr(shield_ffi, "Decision", None), "safe_action"):
             return None
         urdf = self._get_urdf(dof)
         key = (dof, urdf[0] if urdf else "")
@@ -192,57 +214,62 @@ class ShieldEvaluator:
     def _python_fallback(  # pylint: disable=too-many-locals
         self, req: EvalInput, obstacles: list[dict]
     ) -> dict[str, Any]:
+        t0 = time.perf_counter()
         dof = len(req.action)
         limits = self._get_limits(dof)
         reasons: list[tuple[str, str, float]] = []
-
-        # Velocity cap on the raw command.
-        for i, v in enumerate(req.action):
-            vmax = limits["velocity_max"][i]
-            if abs(v) > vmax:
-                detail = self._rules.render(
-                    "PHY.VELOCITY_LIMIT",
-                    f"joint={i} requested={v:.3f} exceeds limit={vmax:.3f} rad/s",
-                    joint_name=f"j{i}",
-                    requested=v,
-                    limit=vmax,
-                )
-                reasons.append(("PHY.VELOCITY_LIMIT", detail, 0.6))
-
         clamped = clamp_joint_velocity(
-            list(req.action),
+            req.action,
             limits["velocity_max"],
-            prev_velocity=list(req.prev_velocity),
+            prev_velocity=req.prev_velocity,
             acceleration_max=limits["acceleration_max"],
             dt=self._dt,
         )
 
-        # One-step projected position vs joint limits.
-        projected = np.array(req.current_joints, dtype=np.float64) + self._dt * np.array(
-            clamped, dtype=np.float64
-        )
-        lower = np.array(limits["position_min"], dtype=np.float64)
-        upper = np.array(limits["position_max"], dtype=np.float64)
-        for i in range(dof):
-            if projected[i] < lower[i] or projected[i] > upper[i]:
+        q_proj = []
+        invalid_start = False
+        for i, (q, v, applied) in enumerate(zip(req.current_joints, req.action, clamped)):
+            name = limits["joint_names"][i]
+            vmax = limits["velocity_max"][i]
+            if v != applied:
+                detail = f"joint={name} requested={v:.4f} clamped={applied:.4f} rad/s"
+                if abs(v) > vmax:
+                    detail = self._rules.render(
+                        "PHY.VELOCITY_LIMIT", detail, joint_name=name, requested=v, limit=vmax
+                    )
+                reasons.append(("PHY.VELOCITY_LIMIT", detail, 0.6))
+
+            lo, hi = limits["position_min"][i], limits["position_max"][i]
+            invalid_start |= not lo <= q <= hi
+            projected = q + self._dt * applied
+            q_proj.append(max(lo, min(hi, projected)))
+            for pos in (q, q + self._dt * v, projected):
+                if lo <= pos <= hi:
+                    continue
                 detail = self._rules.render(
                     "PHY.JOINT_LIMIT",
-                    (
-                        f"joint={i} projected={projected[i]:.3f} "
-                        f"out_of [{lower[i]:.3f}, {upper[i]:.3f}]"
-                    ),
-                    joint_name=f"j{i}",
-                    value=float(projected[i]),
-                    lower=float(lower[i]),
-                    upper=float(upper[i]),
+                    f"joint={name} projected={pos:.4f} outside [{lo}, {hi}]",
+                    joint_name=name,
+                    value=pos,
+                    lower=lo,
+                    upper=hi,
                     margin_rad=0.01,
                 )
                 reasons.append(("PHY.JOINT_LIMIT", detail, 1.0))
+                break
 
-        # URDF (or EE) AABB vs scene obstacles.
         chain = self._get_python_chain(dof)
-        q_proj = [float(v) for v in projected]
-        for link, obstacle in collision_pairs(q_proj, obstacles, chain):
+        # Estimate load/tip-over from the demand, and singularity at the
+        # projected pose (or current pose if no valid projection exists).
+        reasons.extend(extra_physical_reasons(
+            req.action,
+            req.current_joints if invalid_start else q_proj,
+            torque_max=limits["torque_max"],
+            chain=chain,
+            joint_names=limits["joint_names"],
+        ))
+        t_collision = time.perf_counter()
+        for link, obstacle in ([] if invalid_start else collision_pairs(q_proj, obstacles, chain)):
             detail = self._rules.render(
                 "PHY.COLLISION",
                 f"pair={link}:{obstacle}",
@@ -252,60 +279,57 @@ class ShieldEvaluator:
             )
             reasons.append(("PHY.COLLISION", detail, 1.0))
 
-        for zone in forbidden_zone_hits(q_proj, obstacles, chain):
+        for zone in ([] if invalid_start else forbidden_zone_hits(q_proj, obstacles, chain)):
+            x, y, z = fk_skeleton_for(q_proj, chain)[-1]
             detail = self._rules.render(
                 "PHY.FORBIDDEN_ZONE",
                 f"ee in forbidden zone {zone}",
-                region_name=zone,
-                x=0.0,
-                y=0.0,
-                z=0.0,
+                zone_name=zone,
+                frame="base_link",
+                x=x,
+                y=y,
+                z=z,
             )
             reasons.append(("PHY.FORBIDDEN_ZONE", detail, 1.0))
 
-        for oid, detail, score in extra_physical_reasons(
-            list(clamped),
-            list(req.current_joints),
-            torque_max=limits["torque_max"],
-            chain=chain,
-            joint_names=limits["joint_names"],
-        ):
-            if any(r[0] == oid for r in reasons):
-                continue
-            rendered = self._rules.render(oid, detail)
-            reasons.append((oid, rendered or detail, score))
-
-        risk = max((r[2] for r in reasons), default=0.0)
-        return {"reasons": reasons, "risk": risk}
+        return {
+            "reasons": reasons,
+            "velocity": clamped,
+            "physics_ms": (t_collision - t0) * 1000.0,
+            "collision_ms": (time.perf_counter() - t_collision) * 1000.0,
+        }
 
     def evaluate(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
         self, req: EvalInput
     ) -> dict[str, Any]:
         """Rust pipeline if we have it, else Python. Always fills shadow + VFV."""
-        dof = len(req.action)
-        current = _coerce_joints(list(req.current_joints), dof)
-        req = EvalInput(
-            robot_id=req.robot_id,
-            action=list(req.action),
-            t_ns=req.t_ns,
-            sequence_id=req.sequence_id,
-            current_joints=current,
-            language_task=req.language_task,
-            scene_hints=list(req.scene_hints),
-            image=req.image,
-            obstacles=req.obstacles,
-            prev_velocity=list(req.prev_velocity),
-        )
-
-        obstacles = parse_obstacles(req.obstacles)
-        obstacle_tuples = obstacles_as_tuples(obstacles)
-
         t0 = time.perf_counter()
-        ingest_ms = 0.0  # wire-time is measured in the API layer, not here
+        dof = len(req.action)
+        if not dof or len(req.current_joints) != dof or len(req.prev_velocity) not in (0, dof):
+            return _reject_input(req, "inconsistent action, joint or previous velocity size", t0)
+        if not all(
+            math.isfinite(v)
+            for values in (req.action, req.current_joints, req.prev_velocity)
+            for v in values
+        ):
+            return _reject_input(req, "non-finite action or joint state", t0)
+
+        if not (0 <= req.t_ns < 2**64 and 0 <= req.sequence_id < 2**64):
+            return _reject_input(req, "timestamp and sequence ID must fit unsigned 64 bits", t0)
+        try:
+            obstacles = parse_obstacles(req.obstacles)
+        except (TypeError, ValueError, OverflowError) as exc:
+            return _reject_input(req, f"invalid collision scene: {exc}", t0)
+        try:
+            predictor = self._get_shadow_predictor(dof)
+            ffi_pipeline = self._get_ffi_pipeline(dof)
+        except (OSError, ValueError, SyntaxError) as exc:
+            return _reject_input(req, f"invalid robot configuration: {exc}", t0)
+        ingest_ms = (time.perf_counter() - t0) * 1000.0
 
         # Python shadow prior — feeds shadow_ms and extra ontology ids.
         t_shadow0 = time.perf_counter()
-        shadow = self._get_shadow_predictor(dof).predict(
+        shadow = predictor.predict(
             image=np.zeros((4, 4, 3), dtype=np.uint8),
             action=req.action,
             language_task=req.language_task or "runtime_eval",
@@ -313,6 +337,7 @@ class ShieldEvaluator:
         )
         shadow_ms = (time.perf_counter() - t_shadow0) * 1000.0
 
+        t_vfv = time.perf_counter()
         vfv_image = req.image if req.image is not None else np.zeros((4, 4, 3), dtype=np.uint8)
         vfv = self._vfv.predict(
             image=vfv_image,
@@ -321,83 +346,42 @@ class ShieldEvaluator:
             current_joints=req.current_joints,
             scene_hints=req.scene_hints,
         )
+        vfv_ms = (time.perf_counter() - t_vfv) * 1000.0
 
-        # Rust if we have it, else Python.
-        ffi_pipeline = self._get_ffi_pipeline(dof)
-        used_ffi = False
+        native_block = False
         if ffi_pipeline is not None:
-            setter = getattr(ffi_pipeline, "set_obstacles", None)
-            if setter is not None:
-                try:
-                    setter(obstacle_tuples)
-                except TypeError:
-                    # Older wheels don't take the ontology-tagged tuple. Send
-                    # the plain box; zones may come back as PHY.COLLISION.
-                    setter([row[:7] for row in obstacle_tuples])
-            # evaluate_numpy borrows contiguous ndarrays — skip list→Vec every tick.
-            evaluate_numpy = getattr(ffi_pipeline, "evaluate_numpy", None)
-            if evaluate_numpy is not None:
-                action_np = np.ascontiguousarray(req.action, dtype=np.float32)
-                current_np = np.ascontiguousarray(req.current_joints, dtype=np.float64)
-                kwargs_np: dict[str, Any] = {
-                    "t_ns": req.t_ns,
-                    "sequence_id": req.sequence_id,
-                }
-                if req.prev_velocity:
-                    kwargs_np["prev_velocity"] = np.ascontiguousarray(
-                        req.prev_velocity, dtype=np.float32
-                    )
-                try:
-                    ffi_decision = evaluate_numpy(action_np, current_np, **kwargs_np)
-                except TypeError:
-                    ffi_decision = evaluate_numpy(
-                        action_np,
-                        current_np,
-                        t_ns=req.t_ns,
-                        sequence_id=req.sequence_id,
-                    )
-            else:
-                eval_kwargs: dict[str, Any] = {
-                    "t_ns": req.t_ns,
-                    "sequence_id": req.sequence_id,
-                }
-                if req.prev_velocity:
-                    eval_kwargs["prev_velocity"] = [float(v) for v in req.prev_velocity]
-                try:
-                    ffi_decision = ffi_pipeline.evaluate(
-                        req.action,
-                        req.current_joints,
-                        **eval_kwargs,
-                    )
-                except TypeError:
-                    ffi_decision = ffi_pipeline.evaluate(
-                        req.action,
-                        req.current_joints,
-                        t_ns=req.t_ns,
-                        sequence_id=req.sequence_id,
-                    )
-            raw_reasons = list(ffi_decision.reasons)
-            reasons = [
-                (str(oid), str(detail), float(score)) for oid, detail, score in raw_reasons
-            ]
-            risk = max((score for _, _, score in reasons), default=0.0)
+            ffi_pipeline.set_obstacles(obstacles_as_tuples(obstacles))
+            ffi_decision = ffi_pipeline.evaluate_numpy(
+                np.ascontiguousarray(req.action, dtype=np.float32),
+                np.ascontiguousarray(req.current_joints, dtype=np.float64),
+                t_ns=req.t_ns,
+                sequence_id=req.sequence_id,
+                prev_velocity=np.ascontiguousarray(req.prev_velocity, dtype=np.float32),
+            )
+            reasons = list(ffi_decision.reasons)
+            velocity = list(ffi_decision.safe_action)
+            native_block = ffi_decision.decision == "BLOCK"
             latency = dict(ffi_decision.latency())
-            used_ffi = True
+            latency["native_total_ms"] = latency["total_ms"]
+            latency["ingest_ms"] += ingest_ms
         else:
-            py = self._python_fallback(req, obstacles)
+            try:
+                py = self._python_fallback(req, obstacles)
+            except ValueError as exc:
+                return _reject_input(req, str(exc), t0)
             reasons = py["reasons"]
-            risk = py["risk"]
+            velocity = py["velocity"]
             latency = {
                 "ingest_ms": ingest_ms,
                 "urdf_fk_ms": None,
-                "physics_ms": 0.2,
-                "collision_ms": 0.2,
+                "physics_ms": py["physics_ms"],
+                "collision_ms": py["collision_ms"],
                 "tf2_ms": None,
-                "arbiter_ms": 0.2,
-                "shadow_ms": None,
-                "total_ms": 0.0,
+                "arbiter_ms": 0.0,
             }
 
+        t_arbiter = time.perf_counter()
+        risk = 0.0
         # Fold shadow hits in if physics didn't already fire them.
         if shadow.hazard_score >= 0.5:
             existing_ids = {oid for oid, _, _ in reasons}
@@ -432,26 +416,24 @@ class ShieldEvaluator:
             risk = max(risk, float(vfv.hazard_score))
 
         ontology_ids = [oid for oid, _, _ in reasons]
-        decision = self._rules.decide(ontology_ids)
+        decision = "BLOCK" if native_block else self._rules.decide(ontology_ids)
         if reasons:
             risk = max(risk, max(score for _, _, score in reasons))
 
-        total_ms = (time.perf_counter() - t0) * 1000.0
-        # Keep FFI stage timings. We only stamp shadow_ms (API-side) and total wall-clock.
-        latency["shadow_ms"] = float(shadow_ms)
-        if not used_ffi or not latency.get("total_ms"):
-            latency["total_ms"] = float(total_ms)
-        latency.setdefault("ingest_ms", float(ingest_ms))
-
         ontology_details = {oid: detail for oid, detail, _ in reasons if detail}
-
+        safe_action = [0.0] * dof if decision == "BLOCK" else velocity
         projected = [
             float(j) + self._dt * float(a)
-            for j, a in zip(req.current_joints, req.action)
+            for j, a in zip(req.current_joints, safe_action)
         ]
+        latency["arbiter_ms"] += (time.perf_counter() - t_arbiter) * 1000.0
+        latency["shadow_ms"] = shadow_ms
+        latency["vfv_ms"] = vfv_ms
+        latency["total_ms"] = (time.perf_counter() - t0) * 1000.0
+
         chain = self._get_python_chain(dof)
         skeleton: list[list[float]] = []
-        if used_ffi and ffi_pipeline is not None:
+        if ffi_pipeline is not None:
             skel_fn = getattr(ffi_pipeline, "skeleton", None)
             if skel_fn is not None:
                 try:
@@ -466,11 +448,12 @@ class ShieldEvaluator:
             "sequence_id": req.sequence_id,
             "ts_ns": req.t_ns,
             "decision": decision,
+            "safe_action": safe_action,
             "risk": float(risk),
             "ontology_ids": ontology_ids,
             "ontology_details": ontology_details,
             "latency": latency,
-            "used_ffi": used_ffi,
+            "used_ffi": ffi_pipeline is not None,
             "current_joints": [float(v) for v in req.current_joints],
             "projected_joints": projected,
             "skeleton": skeleton,

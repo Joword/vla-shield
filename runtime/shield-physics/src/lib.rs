@@ -9,7 +9,7 @@ use shield_core::scene::SceneGraph;
 use shield_core::types::JointLimits;
 
 pub use calibration::{phy_calibration, PhyCalibration};
-pub use checks::{extra_physical_reasons, ontology_for_projection_error};
+pub use checks::{checked_action, extra_physical_reasons, ontology_for_projection_error};
 pub use semantic::{SemanticConstraint, SemanticConstraintMapper};
 
 /// Joints + EE after one projected step.

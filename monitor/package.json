@@ -6,6 +6,7 @@
     "dev": "next dev --port 3000",
     "build": "next build",
     "start": "next start",
+    "test": "tsc --target es2020 --module commonjs --skipLibCheck --rootDir src --outDir .next/test src/store/telemetry.test.ts && node --test .next/test/store/telemetry.test.js",
     "lint": "next lint"
   },
   "dependencies": {

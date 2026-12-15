@@ -55,11 +55,11 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: monitor
+      args:
+        NEXT_PUBLIC_API_URL: http://api:8000
     restart: unless-stopped
     ports:
       - "3000:3000"
-    environment:
-      NEXT_PUBLIC_API_URL: http://api:8000
     depends_on:
       - api
 

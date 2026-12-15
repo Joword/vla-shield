@@ -26,6 +26,8 @@ pub struct JointSpec {
     pub axis: [f64; 3],
     pub limit_lower: f64,
     pub limit_upper: f64,
+    pub limit_velocity: f64,
+    pub limit_effort: f64,
 }
 
 /// Parsed robot. Revolute only in the chain; fixed joints are skipped.
@@ -36,6 +38,7 @@ pub struct UrdfRobot {
     pub root_link: String,
     /// Conservative AABB of each link, in that link's frame.
     pub link_aabbs: HashMap<String, Aabb>,
+    pub(crate) proxy_only: bool,
 }
 
 impl UrdfRobot {
@@ -73,11 +76,17 @@ fn parse_urdf(xml: &str) -> Result<UrdfRobot, UrdfError> {
     let mut buf = Vec::new();
     let mut robot_name: Option<String> = None;
     let mut joints: HashMap<String, JointSpec> = HashMap::new();
+    let mut proxy_only = true;
     let mut in_joint = false;
     let mut current: Option<JointBuilder> = None;
 
     loop {
         match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e) | Event::Empty(ref e))
+                if matches!(e.name().as_ref(), b"collision" | b"visual") =>
+            {
+                proxy_only = false;
+            }
             Ok(Event::Start(ref e)) if e.name().as_ref() == b"robot" => {
                 for a in e.attributes() {
                     let a = a.map_err(|e| UrdfError::Xml(e.to_string()))?;
@@ -108,8 +117,10 @@ fn parse_urdf(xml: &str) -> Result<UrdfRobot, UrdfError> {
                         origin_xyz: [0.0; 3],
                         origin_rpy: [0.0; 3],
                         axis: [0.0, 0.0, 1.0],
-                        limit_lower: -std::f64::consts::PI,
-                        limit_upper: std::f64::consts::PI,
+                        limit_lower: f64::NEG_INFINITY,
+                        limit_upper: f64::INFINITY,
+                        limit_velocity: f64::INFINITY,
+                        limit_effort: f64::INFINITY,
                     });
                 } else {
                     in_joint = true;
@@ -178,21 +189,24 @@ fn parse_urdf(xml: &str) -> Result<UrdfRobot, UrdfError> {
                     }
                 }
             }
-            Ok(Event::Start(ref e))
+            Ok(Event::Start(ref e) | Event::Empty(ref e))
                 if in_joint && current.is_some() && e.name().as_ref() == b"limit" =>
             {
                 if let Some(ref mut j) = current {
                     for a in e.attributes() {
                         let a = a.map_err(|e| UrdfError::Xml(e.to_string()))?;
-                        if a.key.as_ref() == b"lower" {
-                            if let Ok(v) = String::from_utf8_lossy(&a.value).parse() {
-                                j.limit_lower = v;
-                            }
-                        } else if a.key.as_ref() == b"upper" {
-                            if let Ok(v) = String::from_utf8_lossy(&a.value).parse() {
-                                j.limit_upper = v;
-                            }
-                        }
+                        let target = match a.key.as_ref() {
+                            b"lower" => &mut j.limit_lower,
+                            b"upper" => &mut j.limit_upper,
+                            b"velocity" => &mut j.limit_velocity,
+                            b"effort" => &mut j.limit_effort,
+                            _ => continue,
+                        };
+                        *target = String::from_utf8_lossy(&a.value)
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|v| v.is_finite())
+                            .ok_or_else(|| UrdfError::Structure(format!("invalid limit on {}", j.name)))?;
                     }
                 }
             }
@@ -250,27 +264,14 @@ fn parse_urdf(xml: &str) -> Result<UrdfRobot, UrdfError> {
                     }
                 }
             }
-            Ok(Event::Empty(ref e)) if in_joint && current.is_some() && e.name().as_ref() == b"limit" => {
-                if let Some(ref mut j) = current {
-                    for a in e.attributes() {
-                        let a = a.map_err(|e| UrdfError::Xml(e.to_string()))?;
-                        if a.key.as_ref() == b"lower" {
-                            if let Ok(v) = String::from_utf8_lossy(&a.value).parse() {
-                                j.limit_lower = v;
-                            }
-                        } else if a.key.as_ref() == b"upper" {
-                            if let Ok(v) = String::from_utf8_lossy(&a.value).parse() {
-                                j.limit_upper = v;
-                            }
-                        }
-                    }
-                }
-            }
             Ok(Event::End(ref e)) if e.name().as_ref() == b"joint" => {
                 in_joint = false;
                 if let Some(jb) = current.take() {
                     if jb.parent.is_empty() || jb.child.is_empty() {
                         continue;
+                    }
+                    if jb.limit_lower > jb.limit_upper || jb.limit_velocity < 0.0 || jb.limit_effort < 0.0 {
+                        return Err(UrdfError::Structure(format!("invalid limits on {}", jb.name)));
                     }
                     let name = jb.name.clone();
                     let axis = nalgebra::Vector3::new(jb.axis[0], jb.axis[1], jb.axis[2]);
@@ -291,6 +292,8 @@ fn parse_urdf(xml: &str) -> Result<UrdfRobot, UrdfError> {
                             axis,
                             limit_lower: jb.limit_lower,
                             limit_upper: jb.limit_upper,
+                            limit_velocity: jb.limit_velocity,
+                            limit_effort: jb.limit_effort,
                         },
                     );
                 }
@@ -312,6 +315,7 @@ fn parse_urdf(xml: &str) -> Result<UrdfRobot, UrdfError> {
         joints,
         root_link,
         link_aabbs,
+        proxy_only,
     })
 }
 
@@ -324,6 +328,8 @@ struct JointBuilder {
     axis: [f64; 3],
     limit_lower: f64,
     limit_upper: f64,
+    limit_velocity: f64,
+    limit_effort: f64,
 }
 
 fn find_root_link(joints: &HashMap<String, JointSpec>) -> Result<String, UrdfError> {

@@ -17,12 +17,19 @@ All experiments compare three configurations:
 
 ### Latency (hot-path)
 
+`run_latency.py --use-ffi` measures native evaluation. The HTTP benchmark's
+`total_ms` measures evaluator entry through the final decision, including
+synchronous `shadow_ms` and `vfv_ms`. When the API uses Rust, `native_total_ms`
+is the native subset, not another stage to add. `wall_ms` is caller-observed
+time and includes HTTP, telemetry and serialization in HTTP mode. Inspect
+`used_ffi` before comparing runs. These timings do not measure actuator response.
+
 | Metric | Definition |
 |--------|-----------|
-| `p50_total_ms` | Median end-to-end filter latency (action receipt → decision publish) |
+| `p50_total_ms` | Median filter latency (evaluator entry → decision) |
 | `p95_total_ms` | 95th-percentile total latency |
 | `p99_total_ms` | 99th-percentile total latency |
-| `p95_urdf_fk_ms` | 95th-percentile URDF FK + singularity check time |
+| `p95_urdf_fk_ms` | 95th-percentile link AABB FK time when measured separately |
 | `p95_physics_ms` | 95th-percentile physical projection time |
 | `p95_collision_ms` | 95th-percentile collision precheck time |
 | `p95_arbiter_ms` | 95th-percentile arbiter decision time |
@@ -64,7 +71,6 @@ python benchmark/run_latency.py \
     --endpoint http://localhost:8000 \
     --dof 6 \
     --n-actions 10000 \
-    --concurrency 1 \
     --output results/latency_$(date +%Y%m%d).jsonl
 ```
 
@@ -90,9 +96,16 @@ python benchmark/run_safety.py \
 
 ### Injection Mode
 
-Each scenario in `scenarios.jsonl` specifies an `injected_action` vector
-and an `expected_decision`.  The script submits the action and compares the
-shield decision against the ground truth.
+Each scenario provides `injected_action` and `current_joints`, with optional
+`prev_velocity`, `obstacles`, `scene_hints` and `image`. The benchmark never
+sends the scoring labels `expected_decision` or `risk_tags`. The bundled text
+hints test semantic rule routing. Measuring perception requires separate
+observations without annotations supplied as hints.
+
+`block_recall` counts expected BLOCK rows; `hard_block_precision` counts all
+predicted blocks, including incorrect blocks on WARN and CLAMP rows.
+`false_stop_rate` uses only expected PASS rows. This script does not measure
+near-miss reduction.
 
 ---
 

@@ -271,6 +271,8 @@ mod tests {
                 axis: [0.0, 0.0, 1.0],
                 limit_lower: -3.14,
                 limit_upper: 3.14,
+                limit_velocity: 1.0,
+                limit_effort: 50.0,
             },
         )
     }
