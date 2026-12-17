@@ -90,6 +90,7 @@ class SemanticRiskReport(BaseModel):
     """VFV / hint prior. stale=True until an async pass lands."""
 
     sequence_id: int = 0
+    t_ns: int | None = Field(default=None, ge=0, lt=2**64)
     risk_score: float = 0.0
     triggered: list[str] = Field(default_factory=list)
     stale: bool = True

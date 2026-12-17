@@ -38,12 +38,23 @@ impl AabbBroadPhase {
 
 impl CollisionPrechecker for AabbBroadPhase {
     fn precheck(&self, ctx: &CollisionContext, proposal: &DynProposal) -> CollisionReport {
+        // An unverified frame or missing robot geometry cannot clear a scene.
+        if !ctx.scene_in_robot_frame() {
+            return CollisionReport {
+                hit: true,
+                pairs: vec![CollisionPair {
+                    link: format!("robot root {}", ctx.expected_robot_frame()),
+                    obstacle: format!("scene frame {}", ctx.scene.frame_id),
+                    min_distance: 0.0,
+                }],
+                energy_lower_bound: 0.0,
+            };
+        }
         let raw_boxes = Self::link_aabbs(ctx, proposal);
         if raw_boxes.is_empty() {
             return CollisionReport {
-                hit: false,
-                pairs: Vec::new(),
-                energy_lower_bound: 0.0,
+                hit: !ctx.scene.entities.is_empty(),
+                ..Default::default()
             };
         }
         let link_aabbs: Vec<(String, Aabb)> = raw_boxes
@@ -187,7 +198,8 @@ mod tests {
         let robot = UrdfRobot::from_str(xml).unwrap();
         let chain = UrdfKinematicChain::from_robot(&robot, "base", "ee").unwrap();
         let checker = AabbBroadPhase;
-        let scene = test_scene();
+        let mut scene = test_scene();
+        scene.frame_id = "base".into();
         let lim = limits(1);
         let ctx = CollisionContext::new(&scene, &lim, 0.02).with_urdf(&chain);
         let proposal = DynProposal {
@@ -198,6 +210,48 @@ mod tests {
         };
         let report = checker.precheck(&ctx, &proposal);
         assert!(report.hit, "synthesized link AABB should overlap the shelf");
+        assert!(!report.pairs.is_empty());
+    }
+
+    #[test]
+    fn fixed_tool_geometry_rotates_with_the_driven_joint() {
+        let robot = UrdfRobot::from_str(r#"<robot name="tool">
+            <link name="base"/><link name="mount"/><link name="wrist"/>
+            <link name="tip"><collision><origin xyz="0.5 0 0"/>
+                <geometry><box size="0.1 0.2 0.3"/></geometry>
+            </collision></link>
+            <joint name="mount" type="fixed"><parent link="base"/><child link="mount"/>
+                <origin xyz="1 0 0" rpy="0 0 1.5707963267948966"/></joint>
+            <joint name="yaw" type="continuous"><parent link="mount"/><child link="wrist"/>
+                <axis xyz="0 0 1"/><limit velocity="0.5"/></joint>
+            <joint name="tool" type="fixed"><parent link="wrist"/><child link="tip"/>
+                <origin xyz="1 0 0"/></joint>
+        </robot>"#).unwrap();
+        let chain = UrdfKinematicChain::from_robot(&robot, "base", "tip").unwrap();
+        assert_eq!(chain.dof(), 1);
+        assert_eq!(chain.joints()[0].limit_velocity, 0.5);
+        assert_eq!(chain.collision_depths(), [0, 1, 2, 3]);
+        assert!(chain.ee_position(&[]).is_err());
+        let q = [std::f64::consts::FRAC_PI_2];
+        let ee = chain.ee_position(&q).unwrap();
+        assert!(ee.iter().all(|x| x.abs() < 1e-9));
+        assert_eq!(chain.skeleton(&q).unwrap().last(), Some(&ee));
+        let mut scene = test_scene();
+        scene.frame_id = "base".into();
+        scene.entities[0].aabb = Aabb::new([-0.55, -0.05, -0.05], [-0.45, 0.05, 0.05]);
+        let lim = limits(1);
+        let ctx = CollisionContext::new(&scene, &lim, 0.0).with_urdf(&chain);
+        let mut proposal = DynProposal {
+            joint_positions: q.to_vec(),
+            joint_velocities: vec![0.0],
+            ee_position: ee,
+            ee_orientation: chain.ee_orientation_quat(&q).unwrap(),
+        };
+        let report = AabbBroadPhase.precheck(&ctx, &proposal);
+        assert_eq!(report.pairs.len(), 1);
+        assert_eq!(report.pairs[0].link, "tip");
+        proposal.joint_positions[0] = 0.0;
+        assert!(!AabbBroadPhase.precheck(&ctx, &proposal).hit);
     }
 
     #[test]
@@ -365,6 +419,7 @@ mod tests {
             };
             assert!(!AabbBroadPhase.precheck(&ctx, &proposal).hit);
             let mut occupied = test_scene();
+            occupied.frame_id = "panda_link0".into();
             occupied.entities[0].aabb = Aabb::new(ee, ee).inflated(0.03);
             let occupied_ctx = CollisionContext::new(&occupied, &lim, 0.02).with_urdf(&chain);
             let report = AabbBroadPhase.precheck(&occupied_ctx, &proposal);

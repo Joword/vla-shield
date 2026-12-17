@@ -3,10 +3,11 @@ use shield_collision::broad_phase::AabbBroadPhase;
 use shield_collision::{CollisionContext, CollisionPrechecker};
 use shield_core::action::ActionVector;
 use shield_core::arbiter::{
-    ArbiterDecision, ArbiterReason, CollisionReport, LatencyBreakdown, SafetyEvent,
+    ArbiterDecision, ArbiterReason, LatencyBreakdown, SafetyEvent,
     SemanticRiskReport,
 };
 use shield_core::scene::SceneGraph;
+use shield_core::ontology::OntologyId;
 use shield_core::types::{JointLimits, RunMode};
 use shield_physics::projection::KinematicClampProjector;
 use shield_physics::{checked_action, PhysicalProjector, ProjectionContext};
@@ -165,7 +166,7 @@ impl SafetyPipeline {
         };
         let fk_done = Instant::now();
 
-        let collision_report = match &proposal {
+        let mut reasons = match &proposal {
             Ok(p) => {
                 let mut ctx = CollisionContext::new(scene, limits, self.config.collision_epsilon);
                 if let Some(chain) = chain_ref {
@@ -174,10 +175,18 @@ impl SafetyPipeline {
                 if let Some(boxes) = link_boxes.as_deref() {
                     ctx = ctx.with_link_aabbs(boxes);
                 }
-                self.checker.precheck(&ctx, p)
+                if ctx.scene_in_robot_frame() {
+                    self.checker.precheck(&ctx, p).into_reasons()
+                } else {
+                    vec![ArbiterReason {
+                        ontology_id: OntologyId::new("SYS.SCENE_FRAME_MISMATCH"),
+                        detail: format!("unverified scene frame {:?}", scene.frame_id),
+                        score: 1.0,
+                    }]
+                }
             }
             // No pose to check. checked_action records the projection error.
-            Err(_) => CollisionReport::default(),
+            Err(_) => Vec::new(),
         };
         let collision_done = Instant::now();
         let collision_ms = collision_done.duration_since(fk_done).as_secs_f64() * 1000.0;
@@ -194,17 +203,15 @@ impl SafetyPipeline {
         }
 
         let arbiter_start = Instant::now();
-        let mut reasons = collision_report.into_reasons();
         let checked = checked_action(&proj_ctx, action, &proposal, &mut reasons);
-        self.add_priors(semantic, shadow_owned.as_ref(), &mut reasons);
-        let mut decision = if self.config.mode == RunMode::Monitor {
-            ArbiterDecision::Pass {
-                action: action.clone(),
-                latency: LatencyBreakdown::default(),
-            }
-        } else {
-            ArbiterDecision::from_checked(checked, reasons, LatencyBreakdown::default())
-        };
+        self.add_priors(action.t_ns, semantic, shadow_owned.as_ref(), &mut reasons);
+        let mut decision = ArbiterDecision::with_policy(
+            checked,
+            reasons,
+            LatencyBreakdown::default(),
+            Some(self.config.block_threshold),
+            (self.config.mode == RunMode::Monitor).then_some(action),
+        );
         let arbiter_ms = arbiter_start.elapsed().as_secs_f64() * 1000.0;
 
         let total_ms = Instant::now().duration_since(t0).as_secs_f64() * 1000.0;
@@ -241,11 +248,14 @@ impl SafetyPipeline {
 
     fn add_priors(
         &self,
+        action_ns: u64,
         semantic: &SemanticRiskReport,
         shadow: Option<&ShadowResult>,
         reasons: &mut Vec<ArbiterReason>,
     ) {
-        if self.config.mode != RunMode::PhysicsOnly && !semantic.stale {
+        if self.config.mode != RunMode::PhysicsOnly
+            && semantic.is_fresh(action_ns, self.config.semantic_staleness_ms)
+        {
             for oid in &semantic.triggered {
                 reasons.push(ArbiterReason {
                     ontology_id: oid.clone(),

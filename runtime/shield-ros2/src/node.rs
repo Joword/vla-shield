@@ -21,6 +21,7 @@ pub struct ShieldLifecycleHooks {
     pub urdf_path: Option<PathBuf>,
     pub root_link: String,
     pub ee_link: String,
+    pub config: RuntimeConfig,
     pipeline: Option<SafetyPipeline>,
     armed: bool,
 }
@@ -31,6 +32,7 @@ impl Default for ShieldLifecycleHooks {
             urdf_path: None,
             root_link: "base_link".into(),
             ee_link: "wrist_3_link".into(),
+            config: RuntimeConfig::default(),
             pipeline: None,
             armed: false,
         }
@@ -57,7 +59,7 @@ impl ShieldLifecycleHooks {
         }
         self.urdf_path = Some(urdf_path.clone());
         let pipe = SafetyPipeline::from_urdf_file(
-            RuntimeConfig::default(),
+            self.config.clone(),
             &urdf_path,
             &self.root_link,
             &self.ee_link,
@@ -99,13 +101,7 @@ impl ShieldLifecycleHooks {
     ) -> SafetyDecision {
         match (&self.pipeline, self.armed) {
             (Some(pipe), true) => pipe.evaluate_proposal(proposal, limits, scene, semantic),
-            _ => SafetyDecision {
-                sequence_id: proposal.sequence_id,
-                decision: SafetyDecision::BLOCK,
-                ontology_ids: vec![INACTIVE_ONTOLOGY_ID.into()],
-                risk_score: 1.0,
-                safe_action: vec![0.0; proposal.action.len()],
-            },
+            _ => SafetyDecision::hold(proposal, INACTIVE_ONTOLOGY_ID),
         }
     }
 }

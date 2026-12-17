@@ -203,8 +203,8 @@ impl PyShieldPipeline {
             checker: AabbBroadPhase,
             dt,
             collision_epsilon,
+            scene: Mutex::new(scene_state_from_obstacles(&obstacles, urdf_chain.as_ref())),
             urdf_chain,
-            scene: Mutex::new(scene_state_from_obstacles(&obstacles)),
             #[cfg(feature = "cuda")]
             cuda_ctx,
         })
@@ -267,7 +267,7 @@ impl PyShieldPipeline {
         self.evaluate_impl(action_slice, current_slice, t_ns, sequence_id, &prev_owned)
     }
 
-    /// Replace scene obstacles. Each tuple is
+    /// Replace scene obstacles in the configured URDF root frame. Each tuple is
     /// `(id, min_x, min_y, min_z, max_x, max_y, max_z, ontology_id)`.
     /// `PHY.FORBIDDEN_ZONE` → EE point check; anything else → collision body.
     fn set_obstacles(&self, obstacles: Vec<Obstacle>) -> PyResult<()> {
@@ -275,7 +275,7 @@ impl PyShieldPipeline {
             .scene
             .lock()
             .map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("scene lock poisoned"))?;
-        *scene = scene_state_from_obstacles(&obstacles);
+        *scene = scene_state_from_obstacles(&obstacles, self.urdf_chain.as_ref());
         Ok(())
     }
 
@@ -423,7 +423,7 @@ struct SceneState {
 
 const FORBIDDEN_ZONE_ID: &str = "PHY.FORBIDDEN_ZONE";
 
-fn scene_state_from_obstacles(items: &[Obstacle]) -> SceneState {
+fn scene_state_from_obstacles(items: &[Obstacle], chain: Option<&UrdfKinematicChain>) -> SceneState {
     let mut entities = Vec::new();
     let mut forbidden = Vec::new();
     for (id, x0, y0, z0, x1, y1, z1, ontology_id) in items {
@@ -449,7 +449,7 @@ fn scene_state_from_obstacles(items: &[Obstacle]) -> SceneState {
     }
     SceneState {
         scene: SceneGraph {
-            frame_id: "base_link".into(),
+            frame_id: chain.and_then(UrdfKinematicChain::root_link).unwrap_or("base_link").into(),
             revision: 1,
             entities,
         },

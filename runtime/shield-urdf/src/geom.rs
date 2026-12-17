@@ -264,6 +264,7 @@ mod tests {
             name.to_string(),
             JointSpec {
                 name: name.to_string(),
+                fixed: false,
                 parent: parent.to_string(),
                 child: child.to_string(),
                 origin_xyz: xyz,

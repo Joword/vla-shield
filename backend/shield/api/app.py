@@ -13,6 +13,7 @@ from typing import AsyncGenerator
 import numpy as np
 import redis.asyncio as aioredis
 from fastapi import Body, FastAPI, Query, WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 
 from shield.api.deps import get_redis, get_mysql_pool
@@ -141,7 +142,9 @@ async def evaluate_action(  # pylint: disable=too-many-locals
     hints_raw = payload.get("scene_hints", payload.get("risk_tags")) or []
     scene_hints = [str(h) for h in hints_raw] if isinstance(hints_raw, list) else []
     language_task = str(payload.get("language_task") or payload.get("task") or "")
-    result = app.state.evaluator.evaluate(
+    image = await run_in_threadpool(_decode_image, payload.get("image"))
+    result = await run_in_threadpool(
+        app.state.evaluator.evaluate,
         EvalInput(
             robot_id=robot_id,
             action=action,
@@ -150,8 +153,13 @@ async def evaluate_action(  # pylint: disable=too-many-locals
             current_joints=current,
             language_task=language_task,
             scene_hints=scene_hints,
-            image=_decode_image(payload.get("image")),
+            image=image,
             obstacles=payload.get("obstacles"),
+            scene_frame_id=(
+                str(payload.get("scene_frame_id"))
+                if payload.get("scene_frame_id") is not None
+                else None
+            ),
             prev_velocity=prev_velocity,
         )
     )

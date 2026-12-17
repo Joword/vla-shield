@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 pub struct RuntimeConfig {
     pub robot_id: String,
     pub mode: RunMode,
-    /// Min severity that triggers a hard block (inclusive).
+    /// Escalate warnings and clamps at or above this severity. Catalog
+    /// blocks and unknown rules always stop the command.
     pub block_threshold: Severity,
     /// Semantic report older than this (ms) is stale → physics-only.
     pub semantic_staleness_ms: u64,
@@ -24,7 +25,7 @@ impl Default for RuntimeConfig {
         Self {
             robot_id: "default-robot".into(),
             mode: RunMode::Production,
-            block_threshold: Severity::High,
+            block_threshold: Severity::Critical,
             semantic_staleness_ms: 200,
             collision_epsilon: 0.02,
             dt: 0.01,

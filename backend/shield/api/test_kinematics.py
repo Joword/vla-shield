@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import math
+from pathlib import Path
+
+import pytest
+
 from shield.api.kinematics import (
     collision_pairs,
     confirm_aabb_hit,
@@ -91,3 +96,31 @@ def test_confirm_deflate_drops_grazing_hit() -> None:
         [0.8, 0.8, 0.8],
         0.02,
     ) is True
+
+
+def test_fixed_tool_joints_remain_in_forward_kinematics(tmp_path: Path) -> None:
+    urdf = tmp_path / "fixed_tool.urdf"
+    urdf.write_text(
+        """<robot name="fixed_tool">
+          <link name="base"/><link name="mount"/><link name="wrist"/><link name="tool"/>
+          <joint name="mount_fixed" type="fixed">
+            <parent link="base"/><child link="mount"/>
+            <origin xyz="1 0 0" rpy="0 0 1.5707963267948966"/>
+          </joint>
+          <joint name="wrist_yaw" type="continuous">
+            <parent link="mount"/><child link="wrist"/>
+            <axis xyz="0 0 1"/><limit velocity="1"/>
+          </joint>
+          <joint name="tool_fixed" type="fixed">
+            <parent link="wrist"/><child link="tool"/>
+            <origin xyz="1 0 0"/>
+          </joint>
+        </robot>""",
+        encoding="utf-8",
+    )
+    chain = load_urdf_chain(str(urdf), "base", "tool")
+    assert chain.dof == 1
+    assert len(chain.frames([math.pi / 2])) == 4
+    assert chain.skeleton([0.0])[-1] == pytest.approx([1.0, 1.0, 0.0])
+    assert chain.skeleton([math.pi / 2])[-1] == pytest.approx([0.0, 0.0, 0.0], abs=1e-9)
+    assert chain.link_aabbs([math.pi / 2])[-1][0] == "tool"

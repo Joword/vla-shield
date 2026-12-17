@@ -11,6 +11,7 @@ dataset/ontology/rules_*.json so the UI matches the files.
 from __future__ import annotations
 
 import math
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -58,6 +59,7 @@ class EvalInput:
     scene_hints: list[str] = field(default_factory=list)
     image: np.ndarray | None = None
     obstacles: list[dict] | None = None
+    scene_frame_id: str | None = None
     prev_velocity: list[float] = field(default_factory=list)
 
 
@@ -77,6 +79,15 @@ def _reject_input(req: EvalInput, detail: str, started: float) -> dict[str, Any]
         "projected_joints": [],
         "latency": {"total_ms": (time.perf_counter() - started) * 1000.0},
     }
+
+
+def _reject_scene_frame(req: EvalInput, frame: str, started: float) -> dict[str, Any]:
+    result = _reject_input(req, f"unverified collision scene frame {frame!r}", started)
+    result["ontology_ids"] = ["SYS.SCENE_FRAME_MISMATCH"]
+    result["ontology_details"] = {
+        "SYS.SCENE_FRAME_MISMATCH": result["ontology_details"]["SYS.INVALID_INPUT"]
+    }
+    return result
 
 
 def _sem_template_kwargs(score: float) -> dict[str, Any]:
@@ -112,6 +123,7 @@ class ShieldEvaluator:
         self._vfv = SemanticVFVPredictor()
         self._rules = rule_registry or RuleRegistry.load(ONTOLOGY_DIR)
         self._urdf_chains: dict[int, UrdfChain | None] = {}
+        self._evaluation_lock = threading.RLock()
 
     @property
     def rules(self) -> RuleRegistry:
@@ -299,7 +311,12 @@ class ShieldEvaluator:
             "collision_ms": (time.perf_counter() - t_collision) * 1000.0,
         }
 
-    def evaluate(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
+    def evaluate(self, req: EvalInput) -> dict[str, Any]:
+        """Serialize access to cached FFI scenes and predictor state."""
+        with self._evaluation_lock:
+            return self._evaluate(req)
+
+    def _evaluate(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
         self, req: EvalInput
     ) -> dict[str, Any]:
         """Rust pipeline if we have it, else Python. Always fills shadow + VFV."""
@@ -325,6 +342,17 @@ class ShieldEvaluator:
             ffi_pipeline = self._get_ffi_pipeline(dof)
         except (OSError, ValueError, SyntaxError) as exc:
             return _reject_input(req, f"invalid robot configuration: {exc}", t0)
+        chain = self._get_python_chain(dof)
+        expected_frame = chain.root if chain else "base_link"
+        declared_frame = req.scene_frame_id or expected_frame
+        if obstacles and (
+            not declared_frame.strip()
+            or declared_frame != expected_frame
+            or any(item["frame_id"] and item["frame_id"] != declared_frame for item in obstacles)
+        ):
+            return _reject_scene_frame(req, declared_frame, t0)
+        for obstacle in obstacles:
+            obstacle["frame_id"] = expected_frame
         ingest_ms = (time.perf_counter() - t0) * 1000.0
 
         # Python shadow prior — feeds shadow_ms and extra ontology ids.

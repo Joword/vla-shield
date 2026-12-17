@@ -11,7 +11,7 @@ pub mod qos;
 pub mod tf2;
 
 pub use adapter::{
-    classify_reasons, scene_from_aabbs, ActionProposal, SafetyDecision,
+    classify_reasons, scene_from_aabbs, scene_from_aabbs_in_frame, ActionProposal, SafetyDecision,
 };
 pub use bind::{overlay_bindings, rclrs_bind_table, Direction, TopicBinding};
 pub use overlay::{RiskTelemetry, ShieldRosOverlay};
