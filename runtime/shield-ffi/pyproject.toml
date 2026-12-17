@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "shield-ffi"
-version = "0.6.4"
+version = "0.7.4"
 description = "PyO3 hot-path pipeline for VLA-Shield"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }

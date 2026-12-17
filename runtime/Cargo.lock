@@ -1564,7 +1564,7 @@ dependencies = [
 
 [[package]]
 name = "shield-collision"
-version = "0.6.4"
+version = "0.7.4"
 dependencies = [
  "nalgebra",
  "pretty_assertions",
@@ -1578,7 +1578,7 @@ dependencies = [
 
 [[package]]
 name = "shield-core"
-version = "0.6.4"
+version = "0.7.4"
 dependencies = [
  "nalgebra",
  "pretty_assertions",
@@ -1591,7 +1591,7 @@ dependencies = [
 
 [[package]]
 name = "shield-cuda"
-version = "0.6.4"
+version = "0.7.4"
 dependencies = [
  "cc",
  "thiserror",
@@ -1600,7 +1600,7 @@ dependencies = [
 
 [[package]]
 name = "shield-ffi"
-version = "0.6.4"
+version = "0.7.4"
 dependencies = [
  "numpy",
  "pyo3",
@@ -1616,7 +1616,7 @@ dependencies = [
 
 [[package]]
 name = "shield-io"
-version = "0.6.4"
+version = "0.7.4"
 dependencies = [
  "redis",
  "serde",
@@ -1631,7 +1631,7 @@ dependencies = [
 
 [[package]]
 name = "shield-physics"
-version = "0.6.4"
+version = "0.7.4"
 dependencies = [
  "nalgebra",
  "pretty_assertions",
@@ -1645,7 +1645,7 @@ dependencies = [
 
 [[package]]
 name = "shield-ros2"
-version = "0.6.4"
+version = "0.7.4"
 dependencies = [
  "nalgebra",
  "rclrs",
@@ -1664,7 +1664,7 @@ dependencies = [
 
 [[package]]
 name = "shield-shadow"
-version = "0.6.4"
+version = "0.7.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -1676,7 +1676,7 @@ dependencies = [
 
 [[package]]
 name = "shield-urdf"
-version = "0.6.4"
+version = "0.7.4"
 dependencies = [
  "nalgebra",
  "quick-xml",

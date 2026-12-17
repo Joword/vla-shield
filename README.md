@@ -1,6 +1,6 @@
 # VLA-Shield
 
-[![Version](https://img.shields.io/badge/version-0.6.4-0A7EA4)](https://github.com/Joword/vla-shield) [![ROS 2](https://img.shields.io/badge/ROS%202-Humble%20%7C%20Jazzy-22314E?logo=ros)](https://docs.ros.org/) [![Rust](https://img.shields.io/badge/Rust-1.75%2B-orange?logo=rust)](https://www.rust-lang.org/) [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/) [![Next.js](https://img.shields.io/badge/Next.js-14-000000?logo=next.js)](https://nextjs.org/) [![CUDA](https://img.shields.io/badge/CUDA-optional-76B900?logo=nvidia&logoColor=white)](#cuda-acceleration-layer)
+[![Version](https://img.shields.io/badge/version-0.7.4-0A7EA4)](https://github.com/Joword/vla-shield) [![ROS 2](https://img.shields.io/badge/ROS%202-Humble%20%7C%20Jazzy-22314E?logo=ros)](https://docs.ros.org/) [![Rust](https://img.shields.io/badge/Rust-1.75%2B-orange?logo=rust)](https://www.rust-lang.org/) [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/) [![Next.js](https://img.shields.io/badge/Next.js-14-000000?logo=next.js)](https://nextjs.org/) [![CUDA](https://img.shields.io/badge/CUDA-optional-76B900?logo=nvidia&logoColor=white)](#cuda-acceleration-layer)
 
 **VLA-Shield** is a model-agnostic runtime safety filter for Vision-Language-Action (VLA) policies. It sits after the policy and before the robot: intercept the raw action, project it into kinematics / dynamics, enforce **hard** ontology rules, and emit PASS / WARN / CLAMP / BLOCK — without touching model weights.
 
@@ -8,7 +8,7 @@
 
 <p align="center"><em>Figure 1. Placement: unchanged policy weights in, PASS / CLAMP / BLOCK out. The &lt; 5&nbsp;ms number is a hot-path budget, not a published latency curve.</em></p>
 
-This is **0.6.4** — a lab-runnable stack (gold **22 / 22**, four replay traces). It is not a measured Jetson closed loop.
+This is **0.7.4** — a lab-runnable stack (gold **22 / 22**, four replay traces). It is not a measured Jetson closed loop.
 
 ---
 
@@ -31,11 +31,15 @@ Training-time alignment (RLHF, DPO, SafeVLA) changes the policy. VLA-Shield does
 
 ---
 
-## What 0.6.4 actually contains
+## What 0.7.4 contains
 
 | Piece | Status |
 |---|---|
 | Hot path | URDF FK AABBs → optional CUDA N×M mask → deflate confirm + self-collision (skip two adjacent spans; co-located frames count as one junction on geometry-free models) → arbiter |
+| Scene validation | Obstacle frames must match the URDF root frame; unverified scene frames fail closed |
+| State freshness | ROS joint-state caches expire after 200 ms by default |
+| Monitor mode | Forwards the raw action and records the evaluated verdict, reasons, and risk |
+| API evaluation | Image decoding and serialized evaluator work run in worker threads |
 | Dynamics | Configured bounds intersect the URDF limits. `ActionProposal.prev_velocity`: empty skips acceleration checks; otherwise the command must satisfy both the velocity cap and `prev ± a_max * dt`. An empty intersection blocks. |
 | PHY extras | `PHY.SINGULARITY` / `TIPOVER` / `OVERLOAD` from `dataset/ontology/phy_calibration.json` (same file Rust `include_str!`s and Python loads). Fitted to shipped URDFs + gold PHY-004/006/007 — not a dynamometer ID |
 | VFV | Hints first, then RGB cues from `dataset/ontology/vfv_cues.json` (floors aligned with `rules_semantic.json` `min_score`). CLIP only if `SHIELD_VFV_CLIP=1` |
@@ -197,7 +201,7 @@ On Windows without MSVC `link.exe`:
 ```bash
 set RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-gnu
 maturin build --release
-pip install --force-reinstall --no-deps ../target/wheels/shield_ffi-0.6.4-*.whl
+pip install --force-reinstall --no-deps ../target/wheels/shield_ffi-0.7.4-*.whl
 ```
 
 ---
