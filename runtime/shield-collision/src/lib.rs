@@ -16,7 +16,7 @@ pub struct CollisionContext<'a> {
     pub epsilon: f64,
     /// When set, link AABBs come from URDF FK instead of the old joint-as-X hack.
     pub urdf_chain: Option<&'a UrdfKinematicChain>,
-    /// Caller already ran FK. Uninflated, world frame. Lets the hot path
+    /// Caller already ran FK. Uninflated, robot root frame. Lets the hot path
     /// time FK separately instead of burying it in `collision_ms`.
     pub link_aabbs: Option<&'a [(String, Aabb)]>,
 }
@@ -40,6 +40,19 @@ impl<'a> CollisionContext<'a> {
     pub fn with_link_aabbs(mut self, boxes: &'a [(String, Aabb)]) -> Self {
         self.link_aabbs = Some(boxes);
         self
+    }
+
+    /// Without a URDF, the projected EE and supplied boxes use base_link.
+    pub fn scene_in_robot_frame(&self) -> bool {
+        let root = self.expected_robot_frame();
+        self.scene.entities.is_empty()
+            || (!self.scene.frame_id.is_empty() && self.scene.frame_id == root)
+    }
+
+    pub fn expected_robot_frame(&self) -> &str {
+        self.urdf_chain
+            .and_then(UrdfKinematicChain::root_link)
+            .unwrap_or("base_link")
     }
 }
 

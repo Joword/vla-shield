@@ -64,25 +64,14 @@ impl MySqlStore {
     pub async fn insert_safety_event(&self, event: &SafetyEvent) -> Result<(), sqlx::Error> {
         let payload = serde_json::to_string(event).unwrap_or_default();
 
-        let (decision_str, risk_score, ontology_ids, reasons_json, latency_total) =
-            match &event.decision {
-                ArbiterDecision::Pass { latency, .. } => {
-                    ("PASS", 0.0_f32, "[]".to_string(), "[]".to_string(), latency.total_ms)
-                }
-                ArbiterDecision::Block {
-                    reasons, latency, ..
-                } => {
-                    let oids: Vec<&str> = reasons.iter().map(|r| r.ontology_id.0.as_str()).collect();
-                    let max_score = reasons.iter().map(|r| r.score).fold(0.0_f32, f32::max);
-                    (
-                        "BLOCK",
-                        max_score,
-                        serde_json::to_string(&oids).unwrap_or_default(),
-                        serde_json::to_string(reasons).unwrap_or_default(),
-                        latency.total_ms,
-                    )
-                }
-            };
+        let (decision_str, reasons, latency) = match &event.decision {
+            ArbiterDecision::Pass { reasons, latency, .. } => ("PASS", reasons, latency),
+            ArbiterDecision::Block { reasons, latency, .. } => ("BLOCK", reasons, latency),
+        };
+        let oids: Vec<&str> = reasons.iter().map(|r| r.ontology_id.0.as_str()).collect();
+        let risk_score = reasons.iter().map(|r| r.score).fold(0.0_f32, f32::max);
+        let ontology_ids = serde_json::to_string(&oids).unwrap_or_default();
+        let reasons_json = serde_json::to_string(reasons).unwrap_or_default();
 
         let mode_str = serde_json::to_value(&event.mode)
             .ok()
@@ -107,7 +96,7 @@ impl MySqlStore {
         .bind(&mode_str)
         .bind(&ontology_ids)
         .bind(&reasons_json)
-        .bind(latency_total)
+        .bind(latency.total_ms)
         .bind(&payload)
         .execute(&self.pool)
         .await?;

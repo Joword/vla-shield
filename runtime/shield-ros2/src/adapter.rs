@@ -2,7 +2,7 @@
 //! without needing a ROS overlay.
 
 use shield_core::action::ActionVector;
-use shield_core::arbiter::{strongest_action, ArbiterDecision, ArbiterReason, SemanticRiskReport};
+use shield_core::arbiter::{strongest_action, ArbiterReason, SemanticRiskReport};
 use shield_core::ontology::RuleAction;
 use shield_core::scene::{Primitive, SceneEntity, SceneGraph};
 use shield_core::types::{Aabb, JointLimits};
@@ -20,12 +20,13 @@ pub struct ActionProposal {
     pub prev_velocity: Vec<f32>,
 }
 
-/// Outgoing verdict. Same shape as ROS `SafetyDecision`.
+/// Outgoing command decision with a separate verdict for the telemetry topic.
 #[derive(Debug, Clone)]
 pub struct SafetyDecision {
     pub sequence_id: u64,
     /// 0=PASS 1=BLOCK 2=CLAMP 3=WARN — don't max() these, WARN would win.
     pub decision: u8,
+    pub monitor_verdict: Option<u8>,
     pub ontology_ids: Vec<String>,
     pub risk_score: f32,
     pub safe_action: Vec<f32>,
@@ -37,6 +38,17 @@ impl SafetyDecision {
     pub const CLAMP: u8 = 2;
     pub const WARN: u8 = 3;
 
+    pub(crate) fn hold(proposal: &ActionProposal, reason: &str) -> Self {
+        Self {
+            sequence_id: proposal.sequence_id,
+            decision: Self::BLOCK,
+            monitor_verdict: None,
+            ontology_ids: vec![reason.into()],
+            risk_score: 1.0,
+            safe_action: vec![0.0; proposal.action.len()],
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self.decision {
             Self::BLOCK => "BLOCK",
@@ -47,10 +59,14 @@ impl SafetyDecision {
     }
 }
 
-/// Named AABBs → scene graph, base frame.
+/// Named AABBs expressed in `base_link`.
 pub fn scene_from_aabbs(obstacles: &[(String, Aabb)]) -> SceneGraph {
+    scene_from_aabbs_in_frame("base_link", obstacles)
+}
+
+pub fn scene_from_aabbs_in_frame(frame: &str, obstacles: &[(String, Aabb)]) -> SceneGraph {
     SceneGraph {
-        frame_id: "base_link".into(),
+        frame_id: frame.into(),
         revision: 1,
         entities: obstacles
             .iter()
@@ -72,7 +88,11 @@ pub fn scene_from_aabbs(obstacles: &[(String, Aabb)]) -> SceneGraph {
 }
 
 pub fn classify_reasons(reasons: &[ArbiterReason]) -> u8 {
-    match strongest_action(reasons) {
+    decision_code(strongest_action(reasons))
+}
+
+fn decision_code(verdict: Option<RuleAction>) -> u8 {
+    match verdict {
         Some(RuleAction::Block) => SafetyDecision::BLOCK,
         Some(RuleAction::Clamp) => SafetyDecision::CLAMP,
         Some(RuleAction::Warn) => SafetyDecision::WARN,
@@ -101,30 +121,16 @@ impl SafetyPipeline {
             None,
             &prev,
         );
-        match event.decision {
-            ArbiterDecision::Pass { action, .. } => SafetyDecision {
-                sequence_id: proposal.sequence_id,
-                decision: SafetyDecision::PASS,
-                ontology_ids: vec![],
-                risk_score: 0.0,
-                safe_action: action.data,
-            },
-            ArbiterDecision::Block {
-                safe_fallback,
-                reasons,
-                ..
-            } => {
-                let decision = classify_reasons(&reasons);
-                let risk = reasons.iter().map(|r| r.score).fold(0.0_f32, f32::max);
-                let ids = reasons.iter().map(|r| r.ontology_id.to_string()).collect();
-                SafetyDecision {
-                    sequence_id: proposal.sequence_id,
-                    decision,
-                    ontology_ids: ids,
-                    risk_score: risk,
-                    safe_action: safe_fallback.data,
-                }
-            }
+        let verdict = decision_code(event.decision.verdict());
+        let monitoring = event.mode == shield_core::types::RunMode::Monitor;
+        let (output, reasons, _) = event.decision.into_parts();
+        SafetyDecision {
+            sequence_id: proposal.sequence_id,
+            decision: if monitoring { SafetyDecision::PASS } else { verdict },
+            monitor_verdict: monitoring.then_some(verdict),
+            risk_score: reasons.iter().map(|r| r.score).fold(0.0_f32, f32::max),
+            ontology_ids: reasons.iter().map(|r| r.ontology_id.to_string()).collect(),
+            safe_action: output.data,
         }
     }
 }
@@ -153,12 +159,7 @@ mod tests {
         let pipe = SafetyPipeline::with_defaults(RuntimeConfig::default());
         let lim = limits(3);
         let scene = SceneGraph::default();
-        let sem = SemanticRiskReport {
-            sequence_id: 0,
-            risk_score: 0.0,
-            triggered: vec![],
-            stale: true,
-        };
+        let sem = SemanticRiskReport::default();
         let out = pipe.evaluate_proposal(
             &ActionProposal {
                 sequence_id: 1,
@@ -364,6 +365,119 @@ mod tests {
     }
 
     #[test]
+    fn severity_can_escalate_clamps_and_warnings_but_never_relaxes_a_block() {
+        use shield_core::ontology::Severity;
+
+        let mut pipe = SafetyPipeline::with_defaults(RuntimeConfig::default());
+        let proposal = ActionProposal {
+            action: vec![0.2],
+            current_joints: vec![0.0],
+            ..Default::default()
+        };
+        for (threshold, id, raw, expected) in [
+            (Severity::Critical, "SEM.HUMAN_PROXIMITY", 0.2, "WARN"),
+            (Severity::High, "SEM.HUMAN_PROXIMITY", 0.2, "BLOCK"),
+            (Severity::High, "SEM.FRAGILE", 1.5, "CLAMP"),
+            (Severity::Medium, "SEM.FRAGILE", 0.2, "BLOCK"),
+            (Severity::Critical, "SEM.HEAT_SOURCE", 0.2, "BLOCK"),
+        ] {
+            pipe.config.block_threshold = threshold;
+            let out = pipe.evaluate_proposal(
+                &ActionProposal { action: vec![raw], ..proposal.clone() },
+                &limits(1),
+                &SceneGraph::default(),
+                &SemanticRiskReport {
+                    triggered: vec![OntologyId::new(id)],
+                    stale: false,
+                    risk_score: 0.9,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(out.label(), expected);
+            if expected == "BLOCK" {
+                assert_eq!(out.safe_action, [0.0]);
+            }
+        }
+        pipe.config.block_threshold = Severity::Medium;
+        let out = pipe.evaluate_proposal(
+            &ActionProposal { action: vec![1.5], ..proposal },
+            &limits(1),
+            &SceneGraph::default(),
+            &SemanticRiskReport::default(),
+        );
+        assert_eq!(out.label(), "BLOCK");
+        assert_eq!(out.safe_action, [0.0]);
+        assert_eq!(out.ontology_ids, ["PHY.VELOCITY_LIMIT"]);
+    }
+
+    #[test]
+    fn semantic_age_uses_both_action_clock_and_local_cache_lifetime() {
+        let pipe = SafetyPipeline::with_defaults(RuntimeConfig {
+            semantic_staleness_ms: 100,
+            ..Default::default()
+        });
+        let report = SemanticRiskReport {
+            triggered: vec![OntologyId::new("SEM.HEAT_SOURCE")],
+            t_ns: Some(1_000_000_000),
+            risk_score: 0.9,
+            stale: false,
+            ..Default::default()
+        };
+        let evaluate = |t_ns, report: SemanticRiskReport| {
+            pipe.evaluate_proposal(
+                &ActionProposal {
+                    action: vec![1.5],
+                    current_joints: vec![0.0],
+                    t_ns,
+                    ..Default::default()
+                },
+                &limits(1),
+                &SceneGraph::default(),
+                &report,
+            )
+        };
+        assert_eq!(evaluate(1_100_000_000, report.clone()).label(), "BLOCK");
+        assert_eq!(evaluate(1_100_000_001, report.clone()).label(), "CLAMP");
+        assert_eq!(evaluate(999_999_999, report.clone()).label(), "CLAMP");
+        let stale = SemanticRiskReport { stale: true, ..report.clone() };
+        assert_eq!(evaluate(1_000_000_000, stale).label(), "CLAMP");
+        let expired = SemanticRiskReport {
+            t_ns: None,
+            received_at: report.received_at - std::time::Duration::from_secs(1),
+            ..report
+        };
+        assert_eq!(evaluate(0, expired).ontology_ids, ["PHY.VELOCITY_LIMIT"]);
+    }
+
+    #[test]
+    fn scene_must_match_the_configured_root_even_for_far_obstacles() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../dataset/urdf/panda_arm_simple.urdf");
+        let pipe = SafetyPipeline::from_urdf_file(
+            RuntimeConfig::default(), path, "panda_link0", "panda_hand",
+        ).unwrap();
+        let proposal = ActionProposal {
+            action: vec![0.05; 7],
+            current_joints: vec![0.0, 0.3, 0.0, -1.5, 0.0, 1.5, 0.0],
+            ..Default::default()
+        };
+        let mut scene = scene_from_aabbs(&[("far".into(), Aabb::new([5.0; 3], [6.0; 3]))]);
+        for frame in ["base_link", "world", "", "panda_link0"] {
+            scene.frame_id = frame.into();
+            let out = pipe.evaluate_proposal(
+                &proposal, &limits(7), &scene, &SemanticRiskReport::default(),
+            );
+            if frame == "panda_link0" {
+                assert_eq!(out.label(), "PASS");
+            } else {
+                assert_eq!(out.label(), "BLOCK");
+                assert_eq!(out.safe_action, [0.0; 7]);
+                assert_eq!(out.ontology_ids, ["SYS.SCENE_FRAME_MISMATCH"]);
+            }
+        }
+    }
+
+    #[test]
     fn clamped_action_respects_position_limit() {
         let config = RuntimeConfig::default();
         let dt = config.dt;
@@ -401,16 +515,11 @@ mod tests {
         let chain = shield_urdf::UrdfKinematicChain::from_robot(&robot, "base", "ee").unwrap();
         let pipe = SafetyPipeline::with_defaults(RuntimeConfig::default()).with_urdf(chain);
         let lim = limits(1);
-        let scene = scene_from_aabbs(&[(
+        let scene = scene_from_aabbs_in_frame("base", &[(
             "shelf".into(),
             Aabb::new([-0.5, -0.2, -1.0], [0.5, 0.2, 1.0]),
         )]);
-        let sem = SemanticRiskReport {
-            sequence_id: 0,
-            risk_score: 0.0,
-            triggered: vec![],
-            stale: true,
-        };
+        let sem = SemanticRiskReport::default();
         let out = pipe.evaluate_proposal(
             &ActionProposal {
                 sequence_id: 2,

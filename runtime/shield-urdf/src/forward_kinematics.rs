@@ -8,9 +8,12 @@ use shield_core::types::Aabb;
 use crate::error::UrdfError;
 use crate::urdf_loader::{JointSpec, UrdfRobot};
 
-/// Ordered revolute chain: base link → EE.
+/// The full transform path and the movable joints in command order.
 #[derive(Debug, Clone)]
 pub struct UrdfKinematicChain {
+    root: String,
+    ee: String,
+    path: Vec<JointSpec>,
     joints: Vec<JointSpec>,
     /// Link-frame AABBs keyed by name (root + every child on the chain).
     link_aabbs: HashMap<String, Aabb>,
@@ -20,18 +23,22 @@ pub struct UrdfKinematicChain {
 impl UrdfKinematicChain {
     /// Build from a parsed robot.
     pub fn from_robot(robot: &UrdfRobot, root_link: &str, ee_link: &str) -> Result<Self, UrdfError> {
-        let joints = robot.chain_to(root_link, ee_link)?;
-        // With origin-to-origin proxies, two coincident frames describe one
-        // physical junction. Never infer this from a pose or from real geometry.
+        let path = robot.chain_to(root_link, ee_link)?;
+        let joints = path.iter().filter(|j| !j.fixed).cloned().collect();
+        // With geometry, every joint separates a physical link span.
+        // Geometry-free coincident frames represent one shared junction.
         let mut depth = 0;
         let mut collision_depths = vec![depth];
-        for joint in &joints {
+        for joint in &path {
             if !robot.proxy_only || joint.origin_xyz != [0.0; 3] {
                 depth += 1;
             }
             collision_depths.push(depth);
         }
         Ok(Self {
+            root: root_link.to_string(),
+            ee: ee_link.to_string(),
+            path,
             joints,
             link_aabbs: robot.link_aabbs.clone(),
             collision_depths,
@@ -53,6 +60,7 @@ impl UrdfKinematicChain {
         Ok(&q[..self.dof()])
     }
 
+    /// Limits and names indexed by the position/velocity vector.
     pub fn joints(&self) -> &[JointSpec] {
         &self.joints
     }
@@ -63,25 +71,40 @@ impl UrdfKinematicChain {
     }
 
     pub fn root_link(&self) -> Option<&str> {
-        self.joints.first().map(|j| j.parent.as_str())
+        Some(&self.root)
     }
 
     pub fn ee_link(&self) -> Option<&str> {
-        self.joints.last().map(|j| j.child.as_str())
+        Some(&self.ee)
+    }
+
+    fn walk(
+        &self,
+        q: &[f64],
+        mut visit: impl FnMut(&str, Isometry3<f64>),
+    ) -> Result<Isometry3<f64>, UrdfError> {
+        let q = self.q_arm(q)?;
+        let mut i = 0;
+        let mut world = Isometry3::identity();
+        if let Some(root) = self.root_link() {
+            visit(root, world);
+        }
+        for joint in &self.path {
+            world *= isometry_from_xyz_rpy(joint.origin_xyz, joint.origin_rpy);
+            if !joint.fixed {
+                let axis = Unit::new_normalize(Vector3::from(joint.axis));
+                world.rotation *= UnitQuaternion::from_axis_angle(&axis, q[i]);
+                i += 1;
+            }
+            visit(&joint.child, world);
+        }
+        Ok(world)
     }
 
     /// Link frames from root (identity) through each child, in chain order.
     pub fn link_frames(&self, q: &[f64]) -> Result<Vec<(String, Isometry3<f64>)>, UrdfError> {
-        let q = self.q_arm(q)?;
-        let mut frames = Vec::with_capacity(self.joints.len() + 1);
-        let mut world = Isometry3::identity();
-        if let Some(root) = self.root_link() {
-            frames.push((root.to_string(), world));
-        }
-        for (i, j) in self.joints.iter().enumerate() {
-            world *= joint_transform(j, q[i]);
-            frames.push((j.child.clone(), world));
-        }
+        let mut frames = Vec::with_capacity(self.path.len() + 1);
+        self.walk(q, |name, pose| frames.push((name.to_owned(), pose)))?;
         Ok(frames)
     }
 
@@ -97,7 +120,7 @@ impl UrdfKinematicChain {
             .collect())
     }
 
-    /// World AABBs for every link that actually has geometry.
+    /// AABBs in the chain's root frame.
     pub fn link_world_aabbs(&self, q: &[f64]) -> Result<Vec<(String, Aabb)>, UrdfError> {
         let frames = self.link_frames(q)?;
         let mut out = Vec::with_capacity(frames.len());
@@ -111,12 +134,7 @@ impl UrdfKinematicChain {
 
     /// EE isometry in the root link frame. Same product ROS uses.
     pub fn forward_isometry(&self, q: &[f64]) -> Result<Isometry3<f64>, UrdfError> {
-        let q = self.q_arm(q)?;
-        let mut world = Isometry3::identity();
-        for (i, j) in self.joints.iter().enumerate() {
-            world *= joint_transform(j, q[i]);
-        }
-        Ok(world)
+        self.walk(q, |_, _| {})
     }
 
     /// EE xyz in the root link frame.
@@ -160,17 +178,6 @@ impl UrdfKinematicChain {
 /// Below this, treat the arm as near a singularity.
 /// Matches `dataset/ontology/rules_physical.json` (`min_manipulability`: 0.05).
 pub const SINGULARITY_MANIPULABILITY_THRESHOLD: f64 = 0.05;
-
-fn joint_transform(j: &JointSpec, q: f64) -> Isometry3<f64> {
-    let origin = isometry_from_xyz_rpy(j.origin_xyz, j.origin_rpy);
-    let axis = Vector3::new(j.axis[0], j.axis[1], j.axis[2]);
-    let axis = Unit::new_normalize(axis);
-    let motion = Isometry3::from_parts(
-        Translation3::identity(),
-        UnitQuaternion::from_axis_angle(&axis, q),
-    );
-    origin * motion
-}
 
 fn isometry_from_xyz_rpy(xyz: [f64; 3], rpy: [f64; 3]) -> Isometry3<f64> {
     let t = Translation3::new(xyz[0], xyz[1], xyz[2]);

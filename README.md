@@ -131,14 +131,21 @@ pytest
 For `POST /v1/evaluate`, send joint velocities in `action` and a same-length
 `current_joints` pose in radians. Supply `prev_velocity` to enforce acceleration
 limits. ROS can use the last `/joint_states` sample when the pose is omitted;
-without a pose, evaluation blocks. The bundled models are UR5 for 6 DoF, Panda
-for 7, and a UR5 arm prefix for 8+.
+the sample expires 200 ms after receipt by default. Without a fresh pose,
+evaluation blocks. The bundled models are UR5 for 6 DoF, Panda for 7, and a
+UR5 arm prefix for 8+.
+
+Collision boxes must use the configured URDF root frame. Set
+`scene_frame_id` and, when needed, each obstacle's `frame_id` to that link
+name, such as `base_link` for UR5 or `panda_link0` for Panda. Unverified
+frames block the command.
 
 Use `safe_action` from the response (`safe_action_data` in the Python ROS
 payload), not the input command. In enforcement mode, `BLOCK` returns zeros,
 `CLAMP` returns the constrained command, and `WARN` and `PASS` retain the
 checked command. `projected_joints` reflects that output. The explicit Rust
-`Monitor` mode is observational and does not enforce limits.
+`Monitor` mode forwards the input command and records the would-be verdict,
+risk score, and reasons in telemetry.
 
 ### 3 · Safety monitor (Next.js)
 

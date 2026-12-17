@@ -12,6 +12,8 @@ Same names/QoS as runtime/shield-ros2 overlay. A real node does:
 from __future__ import annotations
 
 import importlib
+import threading
+from time import monotonic_ns
 from typing import Any
 
 from ..api.evaluator import EvalInput, ShieldEvaluator
@@ -64,15 +66,36 @@ def rclpy_available() -> bool:
 class ShieldRosNode:
     """In-process overlay. Empty `current_joints` uses the last joint_state."""
 
-    def __init__(self, evaluator: ShieldEvaluator | None = None) -> None:
+    def __init__(
+        self, evaluator: ShieldEvaluator | None = None, *, joint_state_timeout_ms: int = 200
+    ) -> None:
+        if joint_state_timeout_ms < 0:
+            raise ValueError("joint_state_timeout_ms must be nonnegative")
         self.evaluator = evaluator or ShieldEvaluator()
-        self.last_joints: list[float] = []
+        self._joint_timeout_ns = joint_state_timeout_ms * 1_000_000
+        self._joint_state: tuple[int, list[float]] | None = None
+        self._joint_state_lock = threading.Lock()
         self.rclpy_available = rclpy_available()
 
+    @property
+    def last_joints(self) -> list[float]:
+        q, _ = self._joint_state_snapshot()
+        return q
+
+    def _joint_state_snapshot(self) -> tuple[list[float], str | None]:
+        with self._joint_state_lock:
+            sample = self._joint_state
+            if sample is None:
+                return [], "SYS.MISSING_JOINT_STATE"
+            if monotonic_ns() - sample[0] > self._joint_timeout_ns:
+                return [], "SYS.STALE_JOINT_STATE"
+            return list(sample[1]), None
+
     def on_joint_state(self, q: list[float]) -> None:
-        """Latch `/joint_states` until the next action tick."""
-        if q:
-            self.last_joints = [float(v) for v in q]
+        """Record receipt time together with the positions."""
+        sample = (monotonic_ns(), [float(v) for v in q]) if q else None
+        with self._joint_state_lock:
+            self._joint_state = sample
 
     def on_action(  # pylint: disable=too-many-arguments
         self,
@@ -86,7 +109,20 @@ class ShieldRosNode:
         obstacles: list[dict] | None = None,
     ) -> dict[str, Any]:
         """Evaluate one `/vla_shield/action` and return a decision payload."""
-        q = list(current_joints) if current_joints else list(self.last_joints)
+        if current_joints:
+            q, reason = list(current_joints), None
+        else:
+            q, reason = self._joint_state_snapshot()
+        if reason is not None:
+            return {
+                "topic": "/vla_shield/decision",
+                "sequence_id": sequence_id,
+                "decision": "BLOCK",
+                "safe_action_data": [0.0] * len(action),
+                "ontology_ids": [reason],
+                "risk": 1.0,
+                "telemetry_topic": "/vla_shield/telemetry",
+            }
         out = self.evaluator.evaluate(
             EvalInput(
                 robot_id=robot_id,

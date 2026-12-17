@@ -4,6 +4,7 @@ use crate::types::RunMode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 /// A positive hit must still stop the command if a checker has no pair details.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -44,6 +45,12 @@ impl CollisionReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SemanticRiskReport {
     pub sequence_id: u64,
+    /// Observation time on the action clock, when provided by the producer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t_ns: Option<u64>,
+    /// Bound local cache lifetime even when the producer omits timestamps.
+    #[serde(skip, default = "Instant::now")]
+    pub received_at: Instant,
     pub risk_score: f32,
     pub triggered: Vec<OntologyId>,
     pub stale: bool,
@@ -53,9 +60,26 @@ impl Default for SemanticRiskReport {
     fn default() -> Self {
         Self {
             sequence_id: 0,
+            t_ns: None,
+            received_at: Instant::now(),
             risk_score: 0.0,
             triggered: Vec::new(),
             stale: true,
+        }
+    }
+}
+
+impl SemanticRiskReport {
+    pub fn is_fresh(&self, action_ns: u64, max_age_ms: u64) -> bool {
+        let max_age = Duration::from_millis(max_age_ms);
+        if self.stale || self.received_at.elapsed() > max_age {
+            return false;
+        }
+        match self.t_ns {
+            Some(t) => action_ns
+                .checked_sub(t)
+                .is_some_and(|age| Duration::from_nanos(age) <= max_age),
+            None => true,
         }
     }
 }
@@ -82,18 +106,24 @@ pub struct LatencyBreakdown {
     pub total_ms: f64,
 }
 
-/// Binary audit format. An intercepted command carries its replacement;
-/// ROS and Python distinguish BLOCK / CLAMP / WARN from the reasons.
+/// Binary command outcome. Monitor passes the original command and records
+/// the same verdict and reasons that enforcement would have used.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "decision", rename_all = "UPPERCASE")]
 pub enum ArbiterDecision {
     Pass {
         action: ActionVector,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reasons: Vec<ArbiterReason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verdict: Option<RuleAction>,
         latency: LatencyBreakdown,
     },
     Block {
         safe_fallback: ActionVector,
         reasons: Vec<ArbiterReason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verdict: Option<RuleAction>,
         latency: LatencyBreakdown,
     },
 }
@@ -108,7 +138,11 @@ pub struct ArbiterReason {
 /// Same policy as Python's RuleRegistry: BLOCK > CLAMP > WARN > no hit.
 /// Compile in the catalogs so there is no filesystem access on a control tick.
 pub fn strongest_action(reasons: &[ArbiterReason]) -> Option<RuleAction> {
-    static RULES: OnceLock<HashMap<OntologyId, RuleAction>> = OnceLock::new();
+    rank_reasons(reasons, None)
+}
+
+fn rank_reasons(reasons: &[ArbiterReason], threshold: Option<Severity>) -> Option<RuleAction> {
+    static RULES: OnceLock<HashMap<OntologyId, (RuleAction, Severity)>> = OnceLock::new();
     let mut verdict = None;
     for reason in reasons {
         let rules = RULES.get_or_init(|| {
@@ -125,14 +159,20 @@ pub fn strongest_action(reasons: &[ArbiterReason]) -> Option<RuleAction> {
                 } else {
                     rule.action
                 };
-                (rule.rule_id, action)
+                (rule.rule_id, (action, rule.severity))
             })
             .collect()
         });
-        match rules.get(&reason.ontology_id) {
-            Some(RuleAction::Block) | None => return Some(RuleAction::Block),
-            Some(RuleAction::Clamp) => verdict = Some(RuleAction::Clamp),
-            Some(RuleAction::Warn) if verdict.is_none() => verdict = Some(RuleAction::Warn),
+        let Some(&(action, severity)) = rules.get(&reason.ontology_id) else {
+            return Some(RuleAction::Block);
+        };
+        if threshold.is_some_and(|min| severity >= min) {
+            return Some(RuleAction::Block);
+        }
+        match action {
+            RuleAction::Block => return Some(RuleAction::Block),
+            RuleAction::Clamp => verdict = Some(RuleAction::Clamp),
+            RuleAction::Warn if verdict.is_none() => verdict = Some(RuleAction::Warn),
             _ => {}
         }
     }
@@ -143,19 +183,66 @@ impl ArbiterDecision {
     /// Use only the command whose projected pose was checked, never re-project
     /// in an adapter or forward the unchecked input on a nonblocking verdict.
     pub fn from_checked(
-        mut action: ActionVector,
+        action: ActionVector,
         reasons: Vec<ArbiterReason>,
         latency: LatencyBreakdown,
     ) -> Self {
-        match strongest_action(&reasons) {
-            None => return Self::Pass { action, latency },
-            Some(RuleAction::Block) => action.data.fill(0.0),
-            Some(RuleAction::Clamp | RuleAction::Warn) => {}
+        Self::with_policy(action, reasons, latency, None, None)
+    }
+
+    pub fn with_policy(
+        mut checked: ActionVector,
+        reasons: Vec<ArbiterReason>,
+        latency: LatencyBreakdown,
+        threshold: Option<Severity>,
+        monitor_input: Option<&ActionVector>,
+    ) -> Self {
+        let verdict = rank_reasons(&reasons, threshold);
+        if monitor_input.is_some() || verdict.is_none() {
+            return Self::Pass {
+                action: monitor_input.cloned().unwrap_or(checked),
+                reasons,
+                verdict,
+                latency,
+            };
+        }
+        if verdict == Some(RuleAction::Block) {
+            checked.data.fill(0.0);
         }
         Self::Block {
-            safe_fallback: action,
+            safe_fallback: checked,
             reasons,
+            verdict,
             latency,
+        }
+    }
+
+    /// Older stored events only carry the reasons and the binary outcome.
+    pub fn verdict(&self) -> Option<RuleAction> {
+        match self {
+            Self::Pass { verdict, .. } => *verdict,
+            Self::Block {
+                verdict, reasons, ..
+            } => verdict
+                .or_else(|| strongest_action(reasons))
+                .or(Some(RuleAction::Block)),
+        }
+    }
+
+    pub fn into_parts(self) -> (ActionVector, Vec<ArbiterReason>, LatencyBreakdown) {
+        match self {
+            Self::Pass {
+                action,
+                reasons,
+                latency,
+                ..
+            }
+            | Self::Block {
+                safe_fallback: action,
+                reasons,
+                latency,
+                ..
+            } => (action, reasons, latency),
         }
     }
 

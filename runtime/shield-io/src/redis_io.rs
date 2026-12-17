@@ -38,7 +38,13 @@ impl RedisClient {
     ) -> Result<(), redis::RedisError> {
         let mut conn = self.connection().await?;
         let key = format!("arbiter:{robot_id}");
-        let mode = if decision.is_pass() { "PASS" } else { "BLOCK" };
+        let mode = match decision {
+            ArbiterDecision::Pass {
+                verdict: Some(_), ..
+            } => "MONITOR",
+            ArbiterDecision::Pass { .. } => "PASS",
+            ArbiterDecision::Block { .. } => "BLOCK",
+        };
         let json = serde_json::to_string(decision).unwrap_or_default();
         redis::pipe()
             .hset(&key, "mode", mode)

@@ -1,7 +1,7 @@
 //! Python lists ↔ shield-core types.
 
 use shield_core::action::ActionVector;
-use shield_core::arbiter::{strongest_action, ArbiterDecision, LatencyBreakdown};
+use shield_core::arbiter::{ArbiterDecision, LatencyBreakdown};
 use shield_core::ontology::RuleAction;
 use shield_core::types::JointLimits;
 
@@ -47,34 +47,21 @@ pub struct PyDecisionSummary {
 
 impl From<ArbiterDecision> for PyDecisionSummary {
     fn from(d: ArbiterDecision) -> Self {
-        match d {
-            ArbiterDecision::Pass { action, latency } => PyDecisionSummary {
-                decision: "PASS",
-                safe_action: action.data,
-                reasons: vec![],
-                latency,
-            },
-            ArbiterDecision::Block {
-                safe_fallback,
-                reasons,
-                latency,
-            } => {
-                let decision = match strongest_action(&reasons) {
-                    Some(RuleAction::Clamp) => "CLAMP",
-                    Some(RuleAction::Warn) => "WARN",
-                    _ => "BLOCK",
-                };
-                let rs = reasons
-                    .into_iter()
-                    .map(|r| (r.ontology_id.to_string(), r.detail, r.score))
-                    .collect();
-                PyDecisionSummary {
-                    decision,
-                    safe_action: safe_fallback.data,
-                    reasons: rs,
-                    latency,
-                }
-            }
+        let decision = match d.verdict() {
+            Some(RuleAction::Clamp) => "CLAMP",
+            Some(RuleAction::Warn) => "WARN",
+            Some(RuleAction::Block) => "BLOCK",
+            None => "PASS",
+        };
+        let (action, reasons, latency) = d.into_parts();
+        PyDecisionSummary {
+            decision,
+            safe_action: action.data,
+            reasons: reasons
+                .into_iter()
+                .map(|r| (r.ontology_id.to_string(), r.detail, r.score))
+                .collect(),
+            latency,
         }
     }
 }

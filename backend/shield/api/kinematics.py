@@ -188,6 +188,7 @@ def _axis_angle(axis: list[float], q: float) -> list[list[float]]:
 @dataclass(frozen=True)
 class _Joint:
     name: str
+    fixed: bool
     parent: str
     child: str
     origin_xyz: list[float]
@@ -201,8 +202,9 @@ class _Joint:
 
 @dataclass
 class UrdfChain:
-    """Serial revolute chain from a URDF. 4×4 frames, Z-up, metres."""
+    """Fixed and movable joint path from a URDF. Frames are in metres."""
 
+    path: list[_Joint]
     joints: list[_Joint]
     root: str
     ee: str
@@ -217,12 +219,15 @@ class UrdfChain:
         """(link, 4×4) from root through each child at q."""
         world = _eye()
         frames = [(self.root, world)]
-        n = min(len(q), len(self.joints))
-        for i in range(n):
-            j = self.joints[i]
+        q_index = 0
+        for j in self.path:
             origin = _xyz_rpy_matrix(j.origin_xyz, j.origin_rpy)
-            motion = _axis_angle(j.axis, float(q[i]))
-            world = _matmul(world, _matmul(origin, motion))
+            world = _matmul(world, origin)
+            if not j.fixed:
+                if q_index >= len(q):
+                    raise ValueError("joint state is shorter than the URDF chain")
+                world = _matmul(world, _axis_angle(j.axis, float(q[q_index])))
+                q_index += 1
             frames.append((j.child, world))
         return frames
 
@@ -240,7 +245,7 @@ class UrdfChain:
         frames = self.frames(q)
         boxes: list[tuple[str, list[float], list[float]]] = []
         for idx, (name, m) in enumerate(frames):
-            span = self.joints[idx].origin_xyz if idx < self.dof else [0.06, 0.0, 0.0]
+            span = self.path[idx].origin_xyz if idx < len(self.path) else [0.06, 0.0, 0.0]
             mn, mx = [], []
             for row in m[:3]:
                 center = row[3] + sum(row[k] * span[k] * 0.5 for k in range(3))
@@ -267,13 +272,13 @@ def _chain_between(joints: dict[str, _Joint], root: str, ee: str) -> list[_Joint
 
 @lru_cache(maxsize=8)
 def load_urdf_chain(path: str, root: str, ee: str) -> UrdfChain:
-    """Revolute/continuous joints from root → ee. Skips fixed/prismatic."""
+    """Revolute, continuous and fixed joints from root to EE."""
     tree = ET.parse(path)
     robot = tree.getroot()
     joints: dict[str, _Joint] = {}
     for node in robot.findall("joint"):
         jtype = node.attrib.get("type", "")
-        if jtype not in {"revolute", "continuous"}:
+        if jtype not in {"revolute", "continuous", "fixed"}:
             continue
         parent_el = node.find("parent")
         child_el = node.find("child")
@@ -294,6 +299,7 @@ def load_urdf_chain(path: str, root: str, ee: str) -> UrdfChain:
         child = "" if child_el is None else child_el.attrib.get("link", "")
         joints[node.attrib.get("name", "")] = _Joint(
             name=node.attrib.get("name", ""),
+            fixed=jtype == "fixed",
             parent=parent,
             child=child,
             origin_xyz=_vec3(None if origin is None else origin.attrib.get("xyz")),
@@ -301,13 +307,16 @@ def load_urdf_chain(path: str, root: str, ee: str) -> UrdfChain:
             axis=_vec3(None if axis is None else axis.attrib.get("xyz"), (0.0, 0.0, 1.0)),
             **bounds,
         )
-    chain = _chain_between(joints, root, ee)
+    path_joints = _chain_between(joints, root, ee)
+    actuated = [joint for joint in path_joints if not joint.fixed]
     # Co-located rotations have no intervening span in a geometry-free chain.
     proxy_only = robot.find(".//collision") is None and robot.find(".//visual") is None
     depths = [0]
-    for joint in chain:
+    for joint in path_joints:
         depths.append(depths[-1] + int(not proxy_only or any(joint.origin_xyz)))
-    return UrdfChain(joints=chain, root=root, ee=ee, collision_depths=tuple(depths))
+    return UrdfChain(
+        path=path_joints, joints=actuated, root=root, ee=ee, collision_depths=tuple(depths)
+    )
 
 
 # Same skip / joint-graze deflate as runtime/shield-collision/src/narrow_phase.rs.
@@ -456,6 +465,7 @@ def parse_obstacles(raw: object) -> list[dict]:
                 "max": upper,
                 "label": str(item.get("label") or item.get("id") or "obstacle"),
                 "ontology_id": str(item.get("ontology_id") or "PHY.COLLISION"),
+                "frame_id": str(item.get("frame_id") or ""),
             }
         )
     return out

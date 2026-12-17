@@ -1,5 +1,4 @@
-//! Tiny URDF loader: revolute joints + who connects to whom. Fixed joints
-//! get skipped when we walk the chain.
+//! URDF topology and limits for fixed, revolute and continuous joints.
 
 use std::collections::HashMap;
 use std::fs;
@@ -13,10 +12,11 @@ use shield_core::types::Aabb;
 use crate::error::UrdfError;
 use crate::geom::{merge_geoms, parse_link_aabbs};
 
-/// One revolute joint (parent link → child link).
+/// One parent-to-child transform. Only movable joints consume a position.
 #[derive(Debug, Clone)]
 pub struct JointSpec {
     pub name: String,
+    pub fixed: bool,
     pub parent: String,
     pub child: String,
     /// Parent → joint frame at q = 0. xyz meters, rpy radians.
@@ -30,7 +30,7 @@ pub struct JointSpec {
     pub limit_effort: f64,
 }
 
-/// Parsed robot. Revolute only in the chain; fixed joints are skipped.
+/// Parsed robot with both rigid and articulated connections.
 #[derive(Debug, Clone)]
 pub struct UrdfRobot {
     pub name: String,
@@ -53,7 +53,7 @@ impl UrdfRobot {
         parse_urdf(xml)
     }
 
-    /// Ordered revolute chain `root_link` → `ee_link`.
+    /// Ordered path including fixed joints from `root_link` to `ee_link`.
     pub fn chain_to(&self, root_link: &str, ee_link: &str) -> Result<Vec<JointSpec>, UrdfError> {
         chain_between(&self.joints, root_link, ee_link)
     }
@@ -108,10 +108,11 @@ fn parse_urdf(xml: &str) -> Result<UrdfRobot, UrdfError> {
                         _ => {}
                     }
                 }
-                if jtype == "revolute" || jtype == "continuous" {
+                if matches!(jtype.as_str(), "revolute" | "continuous" | "fixed") {
                     in_joint = true;
                     current = Some(JointBuilder {
                         name,
+                        fixed: jtype == "fixed",
                         parent: String::new(),
                         child: String::new(),
                         origin_xyz: [0.0; 3],
@@ -285,6 +286,7 @@ fn parse_urdf(xml: &str) -> Result<UrdfRobot, UrdfError> {
                         name.clone(),
                         JointSpec {
                             name,
+                            fixed: jb.fixed,
                             parent: jb.parent,
                             child: jb.child,
                             origin_xyz: jb.origin_xyz,
@@ -321,6 +323,7 @@ fn parse_urdf(xml: &str) -> Result<UrdfRobot, UrdfError> {
 
 struct JointBuilder {
     name: String,
+    fixed: bool,
     parent: String,
     child: String,
     origin_xyz: [f64; 3],
@@ -368,6 +371,9 @@ fn chain_between(
     let mut ordered_rev: Vec<JointSpec> = Vec::new();
     let mut cur = ee;
     while cur != root {
+        if ordered_rev.len() >= joints.len() {
+            return Err(UrdfError::Structure(format!("invalid joint path to '{ee}'")));
+        }
         let j = by_child
             .get(cur)
             .ok_or_else(|| {
