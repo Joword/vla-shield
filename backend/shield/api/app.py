@@ -93,7 +93,7 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncGenerator[None, None]:
 
 app = FastAPI(
     title="VLA-Shield Ops API",
-    version="0.6.4",
+    version="0.7.4",
     lifespan=lifespan,
 )
 
